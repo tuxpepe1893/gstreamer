@@ -1,0 +1,57 @@
+/* Exercise the real helper with in-memory GStreamer buffers. No pipeline is opened. */
+#include <assert.h>
+#include <gst/gst.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct _GstMatroskaTrackContext GstMatroskaTrackContext;
+@ORIGINAL@
+@CHANGED@
+
+typedef GstFlowReturn (*Rebuild)(GstElement *, GstMatroskaTrackContext *, GstBuffer **);
+
+static void check_frame(Rebuild rebuild, gboolean fixed, gboolean timed, gsize n)
+{
+    guint8 raw[4096];
+    for (gsize i = 0; i < n; i++) raw[i] = (i * 13) & 0xff;
+    GstBuffer *b = gst_buffer_new_memdup(raw, n);
+    assert(b);
+    if (timed) {
+        GST_BUFFER_PTS(b) = 125 * GST_MSECOND;
+        GST_BUFFER_DTS(b) = 120 * GST_MSECOND;
+        GST_BUFFER_DURATION(b) = 30 * GST_MSECOND;
+        GST_BUFFER_OFFSET(b) = 73;
+        GST_BUFFER_OFFSET_END(b) = 74;
+        GST_BUFFER_FLAG_SET(b, GST_BUFFER_FLAG_DISCONT);
+        GST_BUFFER_FLAG_SET(b, GST_BUFFER_FLAG_MARKER);
+    }
+    assert(rebuild(NULL, NULL, &b) == GST_FLOW_OK && b);
+    GstMapInfo map;
+    assert(gst_buffer_map(b, &map, GST_MAP_READ));
+    assert(map.size == n + 8 && GST_READ_UINT32_BE(map.data) == n + 8);
+    assert(memcmp(map.data + 4, "icpf", 4) == 0);
+    assert(memcmp(map.data + 8, raw, n) == 0);
+    gst_buffer_unmap(b, &map);
+    gboolean keep = fixed && timed;
+    assert(GST_BUFFER_PTS(b) == (keep ? 125 * GST_MSECOND : GST_CLOCK_TIME_NONE));
+    assert(GST_BUFFER_DTS(b) == (keep ? 120 * GST_MSECOND : GST_CLOCK_TIME_NONE));
+    assert(GST_BUFFER_DURATION(b) == (keep ? 30 * GST_MSECOND : GST_CLOCK_TIME_NONE));
+    assert(GST_BUFFER_OFFSET(b) == (keep ? 73 : GST_BUFFER_OFFSET_NONE));
+    assert(GST_BUFFER_OFFSET_END(b) == (keep ? 74 : GST_BUFFER_OFFSET_NONE));
+    assert(!!GST_BUFFER_FLAG_IS_SET(b, GST_BUFFER_FLAG_DISCONT) == keep);
+    assert(!!GST_BUFFER_FLAG_IS_SET(b, GST_BUFFER_FLAG_MARKER) == keep);
+    gst_buffer_unref(b);
+}
+
+int main(void)
+{
+    gst_init(NULL, NULL);
+    const gsize sizes[] = {1, 19, 4096};
+    for (gsize i = 0; i < G_N_ELEMENTS(sizes); i++)
+        for (int timed = 0; timed < 2; timed++) {
+            check_frame(original, FALSE, timed, sizes[i]);
+            check_frame(changed, TRUE, timed, sizes[i]);
+        }
+    gst_deinit();
+    puts("Twelve in-memory header tests passed. The release loses timing, offsets and flags. The patch preserves those fields and all payload bytes.");
+}

@@ -4415,7 +4415,7 @@ gst_matroska_demux_add_prores_header (GstElement * element,
     return GST_FLOW_ERROR;
   }
 
-  frame_size = gst_buffer_get_size (*buf);
+  frame_size = gst_buffer_get_size (*buf) + 8;
 
   GST_WRITE_UINT32_BE (map.data, frame_size);
   map.data[4] = 'i';
@@ -4424,6 +4424,12 @@ gst_matroska_demux_add_prores_header (GstElement * element,
   map.data[7] = 'f';
 
   gst_buffer_unmap (newbuf, &map);
+  /* gst_buffer_append retains metadata from its first buffer. */
+  if (!gst_buffer_copy_into (newbuf, *buf,
+          GST_BUFFER_COPY_TIMESTAMPS | GST_BUFFER_COPY_FLAGS, 0, -1)) {
+    gst_buffer_unref (newbuf);
+    return GST_FLOW_ERROR;
+  }
   *buf = gst_buffer_append (newbuf, *buf);
 
   return GST_FLOW_OK;
