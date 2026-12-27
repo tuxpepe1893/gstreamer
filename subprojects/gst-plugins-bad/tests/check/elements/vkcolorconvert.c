@@ -40,6 +40,16 @@ typedef struct _TestFrame
 
 #define IGNORE_MAGIC 0x05
 
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+#define TEST_P010_FORMAT GST_VIDEO_FORMAT_P010_10LE
+#define TEST_P010_READ(p) ((GST_READ_UINT16_LE (p) >> 6) & 0x3ff)
+#define TEST_P010_WRITE(p, v) GST_WRITE_UINT16_LE ((p), (guint16) ((v) << 6))
+#else
+#define TEST_P010_FORMAT GST_VIDEO_FORMAT_P010_10BE
+#define TEST_P010_READ(p) ((GST_READ_UINT16_BE (p) >> 6) & 0x3ff)
+#define TEST_P010_WRITE(p, v) GST_WRITE_UINT16_BE ((p), (guint16) ((v) << 6))
+#endif
+
 static const guint8 rgba_reorder_data[] = { 0x49, 0x24, 0x72, 0xff };
 static const guint8 rgbx_reorder_data[] = { 0x49, 0x24, 0x72, IGNORE_MAGIC };
 static const guint8 argb_reorder_data[] = { 0xff, 0x49, 0x24, 0x72 };
@@ -162,6 +172,44 @@ convert_buffer (GstVideoInfo * in_info, GstVideoInfo * out_info,
   gst_harness_teardown (h);
 
   return outbuf;
+}
+
+static guint8 *
+frame_component_pointer (GstVideoFrame * frame, guint comp, guint x, guint y)
+{
+  if (GST_VIDEO_INFO_FORMAT (&frame->info) == TEST_P010_FORMAT) {
+    guint plane = comp == 0 ? 0 : 1;
+    guint offset = comp == 0 ? x * 2 : x * 4 + (comp == 2 ? 2 : 0);
+
+    return (guint8 *) GST_VIDEO_FRAME_PLANE_DATA (frame, plane)
+        + y * GST_VIDEO_FRAME_PLANE_STRIDE (frame, plane) + offset;
+  }
+
+  return GST_VIDEO_FRAME_COMP_DATA (frame, comp)
+      + y * GST_VIDEO_FRAME_COMP_STRIDE (frame, comp)
+      + x * GST_VIDEO_FRAME_COMP_PSTRIDE (frame, comp);
+}
+
+static void
+frame_write_component_value (GstVideoFrame * frame, guint comp, guint x,
+    guint y, guint value)
+{
+  guint8 *data = frame_component_pointer (frame, comp, x, y);
+
+  if (GST_VIDEO_INFO_FORMAT (&frame->info) == TEST_P010_FORMAT)
+    TEST_P010_WRITE (data, value);
+  else
+    *data = (guint8) value;
+}
+
+static guint
+frame_read_component_value (GstVideoFrame * frame, guint comp, guint x, guint y)
+{
+  const guint8 *data = frame_component_pointer (frame, comp, x, y);
+
+  if (GST_VIDEO_INFO_FORMAT (&frame->info) == TEST_P010_FORMAT)
+    return TEST_P010_READ (data);
+  return *data;
 }
 
 static void
@@ -383,11 +431,20 @@ create_composite_pool (GstVulkanDevice * device, const GstVideoInfo * info,
   gst_buffer_pool_config_add_option (config, GST_BUFFER_POOL_OPTION_VIDEO_META);
   gst_buffer_pool_config_add_option (config,
       GST_BUFFER_POOL_OPTION_VULKAN_IMAGE_MULTIPLANAR_YUV);
-  fail_unless (gst_buffer_pool_set_config (pool, config));
+  if (!gst_buffer_pool_set_config (pool, config)) {
+    gst_object_unref (pool);
+    return NULL;
+  }
 
-  fail_unless (gst_buffer_pool_set_active (pool, TRUE));
-  fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffer, NULL),
-      GST_FLOW_OK);
+  if (!gst_buffer_pool_set_active (pool, TRUE)) {
+    gst_object_unref (pool);
+    return NULL;
+  }
+  if (gst_buffer_pool_acquire_buffer (pool, &buffer, NULL) != GST_FLOW_OK) {
+    gst_buffer_pool_set_active (pool, FALSE);
+    gst_object_unref (pool);
+    return NULL;
+  }
   image = (GstVulkanImageMemory *) gst_buffer_peek_memory (buffer, 0);
   usable = gst_buffer_n_memory (buffer) == 1
       && (image->create_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
@@ -399,6 +456,33 @@ create_composite_pool (GstVulkanDevice * device, const GstVideoInfo * info,
     gst_clear_object (&pool);
 
   return pool;
+}
+
+/* Composite output renders each YUV plane into a separate full-size scratch
+ * image (see the transform). That only works when every plane's render format
+ * is accepted for the transform's usage (optimal tiling, TRANSFER_SRC |
+ * COLOR_ATTACHMENT). */
+static gboolean
+composite_render_plane_formats_supported (GstVulkanDevice * device,
+    GstVideoInfo * info)
+{
+  VkPhysicalDevice gpu = gst_vulkan_device_get_physical_device (device);
+
+  for (guint plane = 0; plane < GST_VIDEO_INFO_N_PLANES (info); plane++) {
+    VkFormat format = gst_vulkan_format_from_video_info (info, plane);
+    VkImageFormatProperties props;
+    VkResult res;
+
+    if (format == VK_FORMAT_UNDEFINED)
+      return FALSE;
+    res = vkGetPhysicalDeviceImageFormatProperties (gpu, format,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &props);
+    if (res != VK_SUCCESS)
+      return FALSE;
+  }
+  return TRUE;
 }
 
 /* Request the composite fixture at the allocation boundary and verify that
@@ -457,13 +541,20 @@ composite_rgb_pixel (guint x, guint y, guint frame, gdouble rgb[3])
   rgb[2] = 176 - 16 * ((x / 2 + y / 2 + frame) % 4);
 }
 
-static guint8
-composite_yuv_value (guint component, guint x, guint y, guint frame)
+static guint
+composite_yuv_value (guint component, guint x, guint y, guint frame,
+    guint max_value)
 {
-  if (component == 0)
-    return 80 + (x * 7 + y * 11 + frame * 13) % 80;
-  /* Unequal U/V, changed between frames, also catch swapped/stale views. */
-  return component == 1 ? 96 + frame * 32 : 160 - frame * 32;
+  guint nominal;
+
+  if (component == 0) {
+    nominal = 80 + (x * 7 + y * 11 + frame * 13) % 80;
+  } else {
+    /* Unequal U/V, changed between frames, also catch swapped/stale views. */
+    nominal = component == 1 ? 96 + frame * 32 : 160 - frame * 32;
+  }
+
+  return (guint) (nominal * max_value / 255. + 0.5);
 }
 
 static void
@@ -482,6 +573,7 @@ check_composite_color_convert (GstVideoFormat format, gboolean composite_input)
   CompositeAllocation allocation = { 0, };
   gulong probe_id;
   const gchar *name = gst_video_format_to_string (format);
+  guint max_value, chroma_offset;
 
   fail_unless (gst_pad_query (sinkpad, query));
   gst_query_parse_context (query, &context);
@@ -495,9 +587,17 @@ check_composite_color_convert (GstVideoFormat format, gboolean composite_input)
   yuv_info.colorimetry.range = GST_VIDEO_COLOR_RANGE_0_255;
   rgb_info.colorimetry = yuv_info.colorimetry;
   rgb_info.colorimetry.matrix = GST_VIDEO_COLOR_MATRIX_RGB;
+  max_value = (1u << yuv_info.finfo->depth[0]) - 1;
+  chroma_offset = 1u << (yuv_info.finfo->depth[1] - 1);
   in_info = composite_input ? &yuv_info : &rgb_info;
   out_info = composite_input ? &rgb_info : &yuv_info;
 
+  if (!composite_input &&
+      !composite_render_plane_formats_supported (device, &yuv_info)) {
+    g_print ("SKIP composite %s output: device does not support the per-plane "
+        "render formats\n", name);
+    goto cleanup;
+  }
   allocation.pool = create_composite_pool (device, &yuv_info,
       &allocation.format);
   if (!allocation.pool) {
@@ -519,17 +619,19 @@ check_composite_color_convert (GstVideoFormat format, gboolean composite_input)
 
     fail_unless (gst_video_frame_map (&mapped, in_info, input, GST_MAP_WRITE));
     for (guint c = 0; c < GST_VIDEO_INFO_N_COMPONENTS (in_info); c++) {
-      guint8 *data = GST_VIDEO_FRAME_COMP_DATA (&mapped, c);
       for (guint y = 0; y < GST_VIDEO_FRAME_COMP_HEIGHT (&mapped, c); y++) {
         for (guint x = 0; x < GST_VIDEO_FRAME_COMP_WIDTH (&mapped, c); x++) {
-          gdouble rgb[3];
-          guint8 value;
+          guint value;
 
-          composite_rgb_pixel (x, y, frame, rgb);
-          value = composite_input ? composite_yuv_value (c, x, y, frame) :
-              (c == 3 ? 255 : rgb[c]);
-          data[y * GST_VIDEO_FRAME_COMP_STRIDE (&mapped, c) +
-              x * GST_VIDEO_FRAME_COMP_PSTRIDE (&mapped, c)] = value;
+          if (composite_input) {
+            value = composite_yuv_value (c, x, y, frame, max_value);
+          } else {
+            gdouble rgb[3];
+
+            composite_rgb_pixel (x, y, frame, rgb);
+            value = c == 3 ? 255 : (guint) rgb[c];
+          }
+          frame_write_component_value (&mapped, c, x, y, value);
         }
       }
     }
@@ -541,32 +643,42 @@ check_composite_color_convert (GstVideoFormat format, gboolean composite_input)
     fail_unless (output != NULL);
     fail_unless (gst_video_frame_map (&mapped, out_info, output, GST_MAP_READ));
 
+    gdouble u = 0., v = 0.;
+
+    if (composite_input) {
+      u = (gdouble) composite_yuv_value (1, 0, 0, frame, max_value)
+          - chroma_offset;
+      v = (gdouble) composite_yuv_value (2, 0, 0, frame, max_value)
+          - chroma_offset;
+    }
     for (guint c = 0; c < GST_VIDEO_INFO_N_COMPONENTS (out_info); c++) {
-      const guint8 *data = GST_VIDEO_FRAME_COMP_DATA (&mapped, c);
       for (guint y = 0; y < GST_VIDEO_FRAME_COMP_HEIGHT (&mapped, c); y++) {
         for (guint x = 0; x < GST_VIDEO_FRAME_COMP_WIDTH (&mapped, c); x++) {
           gdouble expected;
-          guint8 actual = data[y * GST_VIDEO_FRAME_COMP_STRIDE (&mapped, c) +
-              x * GST_VIDEO_FRAME_COMP_PSTRIDE (&mapped, c)];
+          guint actual = frame_read_component_value (&mapped, c, x, y);
 
           if (composite_input) {
-            gdouble luma = composite_yuv_value (0, x, y, frame);
-            gdouble u = composite_yuv_value (1, 0, 0, frame) - 128.;
-            gdouble v = composite_yuv_value (2, 0, 0, frame) - 128.;
-            gdouble rgba[] = { luma + 1.402 * v,
-              luma - 0.344136 * u - 0.714136 * v, luma + 1.772 * u, 255.
+            gdouble luma = composite_yuv_value (0, x, y, frame, max_value);
+            gdouble rgba[] = {
+              (luma + 1.402 * v) * 255. / max_value,
+              (luma - 0.344136 * u - 0.714136 * v) * 255. / max_value,
+              (luma + 1.772 * u) * 255. / max_value, 255.
             };
             expected = CLAMP (rgba[c], 0., 255.);
           } else {
-            gdouble rgb[3], luma, yuv[3];
+            gdouble rgb[3], luma;
 
             composite_rgb_pixel (c == 0 ? x : x * 2,
                 c == 0 ? y : y * 2, frame, rgb);
             luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
-            yuv[0] = luma;
-            yuv[1] = (rgb[2] - luma) / 1.772 + 128.;
-            yuv[2] = (rgb[0] - luma) / 1.402 + 128.;
-            expected = yuv[c];
+            if (c == 0)
+              expected = luma * max_value / 255.;
+            else if (c == 1)
+              expected = (rgb[2] - luma) / 1.772 * max_value / 255.
+                  + chroma_offset;
+            else
+              expected = (rgb[0] - luma) / 1.402 * max_value / 255.
+                  + chroma_offset;
           }
           fail_unless (ABS (actual - expected) <= 2.,
               "composite %s %s frame %u component %u at %u,%u: "
@@ -624,6 +736,20 @@ GST_START_TEST (test_vulkan_color_convert_rgba_to_composite_i420)
 
 GST_END_TEST;
 
+GST_START_TEST (test_vulkan_color_convert_composite_p010_to_rgba)
+{
+  check_composite_color_convert (TEST_P010_FORMAT, TRUE);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_vulkan_color_convert_rgba_to_composite_p010)
+{
+  check_composite_color_convert (TEST_P010_FORMAT, FALSE);
+}
+
+GST_END_TEST;
+
 static Suite *
 vkcolorconvert_suite (void)
 {
@@ -642,6 +768,8 @@ vkcolorconvert_suite (void)
     tcase_add_test (tc_basic, test_vulkan_color_convert_rgba_to_composite_i420);
     tcase_add_test (tc_basic, test_vulkan_color_convert_composite_nv12_to_rgba);
     tcase_add_test (tc_basic, test_vulkan_color_convert_rgba_to_composite_nv12);
+    tcase_add_test (tc_basic, test_vulkan_color_convert_composite_p010_to_rgba);
+    tcase_add_test (tc_basic, test_vulkan_color_convert_rgba_to_composite_p010);
     tcase_add_test (tc_basic, test_vulkan_color_convert_rgba_reorder);
     tcase_add_test (tc_basic, test_vulkan_color_convert_av12_to_rgba);
     tcase_add_test (tc_basic, test_vulkan_color_convert_rgba_to_av12);

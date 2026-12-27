@@ -1,6 +1,8 @@
 /* GStreamer Wayland Library
  *
- * Copyright (C) 2014 Collabora Ltd.
+ * Copyright (C) 2016 STMicroelectronics SA
+ * Copyright (C) 2016 Fabien Dessenne <fabien.dessenne@st.com>
+ * Copyright (C) 2022 Collabora Ltd.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -21,37 +23,18 @@
 #pragma once
 
 #include <gst/wayland/wayland.h>
+
 #include <gst/video/video.h>
 
 G_BEGIN_DECLS
 
-#define GST_TYPE_WL_BUFFER gst_wl_buffer_get_type ()
+#ifndef GST_CAPS_FEATURE_MEMORY_DMABUF
+#define GST_CAPS_FEATURE_MEMORY_DMABUF "memory:DMABuf"
+#endif
 
-GST_WL_API
-G_DECLARE_FINAL_TYPE (GstWlBuffer, gst_wl_buffer, GST, WL_BUFFER, GstObject);
+void gst_wl_linux_dmabuf_init_once (void);
 
-struct _GstWlBuffer
-{
-  GstObject parent_instance;
-};
-
-GST_WL_API
-GstWlBuffer * gst_buffer_add_wl_buffer (GstBuffer * gstbuffer,
-    struct wl_buffer * wlbuffer, GstWlWindow * window);
-
-GST_WL_API
-GstWlBuffer * gst_buffer_get_wl_buffer (GstWlWindow * window, GstBuffer * gstbuffer);
-
-GST_WL_API
-void gst_wl_buffer_attach (GstWlBuffer * self, struct wl_surface *surface);
-
-GST_WL_API
-void gst_wl_buffer_detach (GstWlBuffer * self);
-
-GST_WL_API
-GstVideoMeta * gst_wl_buffer_get_video_meta (GstWlBuffer * self);
-
-GST_WL_API
-GstVideoCropMeta * gst_wl_buffer_get_video_crop_meta (GstWlBuffer * self);
+struct wl_buffer *gst_wl_linux_dmabuf_construct_wl_buffer (GstBuffer * buf,
+    GstWlDisplay * display, const GstVideoInfoDmaDrm * drm_info);
 
 G_END_DECLS

@@ -63,6 +63,8 @@ static GList *capture_list = nullptr;
 
 #define D3D11_WINRT_CAPTURE_PROP_NAME "gst-d3d11-winrt-capture"
 #define WM_GST_D3D11_WINRT_CAPTURE_CLOSED (WM_USER + 1)
+/* One buffer for the last frame, two for new ones */
+#define CAPTURE_POOL_SIZE 3
 
 typedef struct
 {
@@ -124,6 +126,7 @@ struct GstD3D11WinRTCaptureInner
 {
   ~GstD3D11WinRTCaptureInner()
   {
+    last_frame = nullptr;
     CLOSE_COM (session);
     CLOSE_COM (pool);
     CLOSE_COM (item);
@@ -143,6 +146,10 @@ struct GstD3D11WinRTCaptureInner
   ComPtr < IGraphicsCaptureItem > item;
   ComPtr < IDirect3D11CaptureFramePool > pool;
   ComPtr < IGraphicsCaptureSession > session;
+  ComPtr < IDirect3D11CaptureFrame > last_frame;
+  RECT client_rect = { 0, };
+  RECT bound_rect = { 0, };
+  POINT client_pos = { 0, };
 
   bool closed = false;
 };
@@ -521,7 +528,7 @@ gst_d3d11_winrt_configure (GstD3D11WinRTCapture * self)
 
   hr = pool_statics2->CreateFreeThreaded (inner->d3d_device.Get (),
       DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-      1, self->pool_size, &inner->pool);
+      CAPTURE_POOL_SIZE, self->pool_size, &inner->pool);
   if (!gst_d3d11_result (hr, self->device)) {
     GST_ERROR_OBJECT (self, "Could not setup pool");
     goto error;
@@ -888,15 +895,24 @@ again:
   QueryPerformanceCounter (&now);
   timeout = now.QuadPart + 5 * self->frequency.QuadPart;
 
+  guint num_frames = 0;
   do {
     hr = inner->pool->TryGetNextFrame (&frame);
-    if (frame)
-      break;
+    if (frame) {
+      inner->last_frame = frame;
+      if (++num_frames < CAPTURE_POOL_SIZE)
+        continue;
+    }
 
     if (!gst_d3d11_result (hr, self->device)) {
       GST_ERROR_OBJECT (self, "Could not capture frame");
       return GST_FLOW_ERROR;
     }
+
+    /* The newest frame, or the last one again if nothing is new */
+    frame = inner->last_frame;
+    if (frame)
+      break;
 
     SleepConditionVariableCS (&self->cond, &self->lock, 1);
     QueryPerformanceCounter (&now);
@@ -929,9 +945,10 @@ again:
         self->pool_size.Width, self->pool_size.Height, size.Width, size.Height);
     self->pool_size = size;
     frame = nullptr;
+    inner->last_frame = nullptr;
     hr = inner->pool->Recreate (inner->d3d_device.Get (),
         DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-        1, self->pool_size);
+        CAPTURE_POOL_SIZE, self->pool_size);
     if (!gst_d3d11_result (hr, self->device)) {
       GST_ERROR_OBJECT (self, "Could not recreate");
       return GST_FLOW_ERROR;
@@ -995,6 +1012,16 @@ again:
       GST_ERROR_OBJECT (self, "Could not get client rect");
       return GST_FLOW_ERROR;
     }
+
+    /* A minimized window has no client area, so keep the last one */
+    if (IsIconic (self->window_handle)) {
+      client_rect = inner->client_rect;
+      bound_rect = inner->bound_rect;
+      client_pos = inner->client_pos;
+    }
+    inner->client_rect = client_rect;
+    inner->bound_rect = bound_rect;
+    inner->client_pos = client_pos;
 
     width = client_rect.right - client_rect.left;
     height = client_rect.bottom - client_rect.top;

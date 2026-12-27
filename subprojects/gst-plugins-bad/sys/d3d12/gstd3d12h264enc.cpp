@@ -26,6 +26,7 @@
 #include "gstd3d12dpbstorage.h"
 #include "gstd3d12pluginutils.h"
 #include <gst/base/gstqueuearray.h>
+#include <gst/pbutils/codec-utils.h>
 #include <gst/codecparsers/gsth264parser.h>
 #include <gst/codecparsers/gsth264bitwriter.h>
 #include <directx/d3dx12.h>
@@ -37,7 +38,6 @@
 #include <string>
 #include <mutex>
 #include <condition_variable>
-#include <unordered_map>
 #include <memory>
 #include <algorithm>
 
@@ -51,17 +51,16 @@ GST_DEBUG_CATEGORY_STATIC (gst_d3d12_h264_enc_debug);
 #define DOC_SINK_CAPS \
     "video/x-raw(" GST_CAPS_FEATURE_MEMORY_D3D12_MEMORY "), " \
     "format = (string) NV12, " \
-    "width = (int) [ 1, 4096 ], height = (int) [ 1, 4096 ], " \
-    "interlace-mode = (string) progressive; " \
+    "width = (int) [ 1, 4096 ], height = (int) [ 1, 4096 ]; " \
     "video/x-raw, format = (string) NV12, " \
-    "width = (int) [ 1, 4096 ], height = (int) [ 1, 4096 ], " \
-    "interlace-mode = (string) progressive"
+    "width = (int) [ 1, 4096 ], height = (int) [ 1, 4096 ]"
 
 #define DOC_SRC_CAPS \
     "video/x-h264, " \
     "width = (int) [ 1, 4096 ], height = (int) [ 1, 4096 ], " \
     "stream-format = (string) byte-stream, alignment = (string) au, " \
-    "profile = (string) { high, main, constrained-baseline }"
+    "profile = (string) { high, progressive-high, constrained-high, " \
+    "main, constrained-baseline }"
 
 enum
 {
@@ -85,6 +84,7 @@ enum
   PROP_SLICE_MODE,
   PROP_SLICE_PARTITION,
   PROP_CC_INSERT,
+  PROP_BFRAMES,
 };
 
 #define DEFAULT_AUD TRUE
@@ -119,14 +119,10 @@ struct GstD3D12H264EncClassData
 class GstD3D12H264EncGop
 {
 public:
-  void Init (guint gop_length)
+  void Init (guint gop_length, guint bframes)
   {
-    /* TODO: pic_order_cnt_type == 0 for b-frame  */
-    gop_struct_.pic_order_cnt_type = 2;
-    if (gop_length == 1)
-      gop_struct_.PPicturePeriod = 0;
-    else
-      gop_struct_.PPicturePeriod = 1;
+    gop_struct_.pic_order_cnt_type = bframes ? 0 : 2;
+    gop_struct_.PPicturePeriod = gop_length == 1 ? 0 : bframes + 1;
 
     /* 0 means infinite */
     if (gop_length == 0) {
@@ -159,15 +155,20 @@ public:
       MaxPicOrderCnt_ = MaxFrameNum_ * 2;
     } else {
       guint log2_max_pic_order_cnt = gop_struct_.log2_max_frame_num_minus4 + 5;
+
+      /* POC increases by 2 per frame. Use enough bits for pic_order_cnt_lsb
+       * so the decoder does not mistake the POC difference between
+       * consecutive reference pictures for a wraparound. */
+      guint max_poc_delta = 2 * (bframes + 1);
+      while ((1u << log2_max_pic_order_cnt) < 2 * max_poc_delta)
+        log2_max_pic_order_cnt++;
+
       log2_max_pic_order_cnt = MIN (16, log2_max_pic_order_cnt);
-      gop_struct_.log2_max_pic_order_cnt_lsb_minus4 = log2_max_pic_order_cnt - 4;
+      gop_struct_.log2_max_pic_order_cnt_lsb_minus4 =
+          log2_max_pic_order_cnt - 4;
 
       MaxPicOrderCnt_ = 1 << log2_max_pic_order_cnt;
     }
-
-    gop_start_ = true;
-    frame_num_ = 0;
-    encode_order_ = 0;
   }
 
   D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_H264
@@ -177,50 +178,44 @@ public:
   }
 
   void
-  FillPicCtrl (D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA_H264 & pic_ctrl)
+  FillPicCtrl (const GstD3D12EncoderFrame *frame,
+      D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA_H264 & pic_ctrl)
   {
-    if (gop_start_) {
+    if (frame->type == GST_D3D12_ENCODER_FRAME_IDR) {
       pic_ctrl.FrameType = D3D12_VIDEO_ENCODER_FRAME_TYPE_H264_IDR_FRAME;
-      pic_ctrl.idr_pic_id = idr_pic_id_;
-      pic_ctrl.FrameDecodingOrderNumber = 0;
-      pic_ctrl.PictureOrderCountNumber = 0;
-      pic_ctrl.TemporalLayerIndex = 0;
-      idr_pic_id_++;
-      gop_start_ = false;
+      frame_num_ = 0;
+      idr_order_ = frame->display_order;
+    } else if (frame->type == GST_D3D12_ENCODER_FRAME_B) {
+      pic_ctrl.FrameType = D3D12_VIDEO_ENCODER_FRAME_TYPE_H264_B_FRAME;
     } else {
       pic_ctrl.FrameType = D3D12_VIDEO_ENCODER_FRAME_TYPE_H264_P_FRAME;
-      pic_ctrl.idr_pic_id = idr_pic_id_;
-      pic_ctrl.FrameDecodingOrderNumber = frame_num_;
+    }
+
+    pic_ctrl.TemporalLayerIndex = 0;
+    pic_ctrl.idr_pic_id = idr_pic_id_;
+    pic_ctrl.FrameDecodingOrderNumber = frame_num_;
+    if (gop_struct_.pic_order_cnt_type == 0) {
+      pic_ctrl.PictureOrderCountNumber =
+          ((frame->display_order - idr_order_) * 2) % MaxPicOrderCnt_;
+    } else {
       pic_ctrl.PictureOrderCountNumber = ((guint) frame_num_) * 2;
-      pic_ctrl.TemporalLayerIndex = 0;
     }
 
-    /* And increase frame num */
-    /* FIXME: frame_num = (frame_num_of_pref_ref_pic + 1) % ...  */
-    frame_num_ = (frame_num_ + 1) % MaxFrameNum_;
-    encode_order_++;
-    if (gop_struct_.GOPLength != 0 && encode_order_ >= gop_struct_.GOPLength) {
-      frame_num_ = 0;
-      encode_order_ = 0;
-      gop_start_ = true;
-    }
-  }
+    if (frame->type == GST_D3D12_ENCODER_FRAME_IDR)
+      idr_pic_id_++;
 
-  void ForceKeyUnit ()
-  {
-    frame_num_ = 0;
-    encode_order_ = 0;
-    gop_start_ = true;
+    /* Non-reference pictures do not advance frame_num. */
+    if (frame->type != GST_D3D12_ENCODER_FRAME_B)
+      frame_num_ = (frame_num_ + 1) % MaxFrameNum_;
   }
 
 private:
   D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_H264 gop_struct_ = { };
+  guint64 idr_order_ = 0;
   guint16 frame_num_ = 0;
   guint16 idr_pic_id_ = 0;
   guint32 MaxFrameNum_ = 16;
   guint32 MaxPicOrderCnt_ = 16;
-  guint64 encode_order_ = 0;
-  bool gop_start_ = false;
 };
 
 class GstD3D12H264EncDpb
@@ -401,32 +396,34 @@ struct GstD3D12H264EncPrivate
 {
   GstD3D12H264EncPrivate ()
   {
-    cc_sei = g_array_new (FALSE, FALSE, sizeof (GstH264SEIMessage));
-    g_array_set_clear_func (cc_sei, (GDestroyNotify) gst_h264_sei_clear);
+    sei_messages = g_array_new (FALSE, FALSE, sizeof (GstH264SEIMessage));
+    g_array_set_clear_func (sei_messages, (GDestroyNotify) gst_h264_sei_clear);
   }
 
   ~GstD3D12H264EncPrivate ()
   {
-    g_array_unref (cc_sei);
+    g_array_unref (sei_messages);
   }
 
   GstVideoInfo info;
   GstD3D12H264SPS sps;
   std::vector<GstD3D12H264PPS> pps;
   GstH264Profile selected_profile;
+  bool constraint_set4 = false;
+  bool constraint_set5 = false;
   GstD3D12H264EncGop gop;
   std::unique_ptr<GstD3D12H264EncDpb> dpb;
-  guint64 display_order = 0;
-  GArray *cc_sei;
+  GArray *sei_messages;
 
   std::mutex prop_lock;
+  GstD3D12EncoderDirtyFlags dirty_flags = GST_D3D12_ENCODER_DIRTY_NONE;
 
   GstD3D12EncoderConfig encoder_config = { };
 
   D3D12_VIDEO_ENCODER_PROFILE_H264 profile_h264 =
       D3D12_VIDEO_ENCODER_PROFILE_H264_MAIN;
   D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_H264 config_h264 = { };
-  D3D12_VIDEO_ENCODER_LEVELS_H264 level_h264;
+  D3D12_VIDEO_ENCODER_LEVELS_H264 level_h264 = { };
   D3D12_VIDEO_ENCODER_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_SLICES
       layout_slices = { };
   D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_H264 gop_struct_h264 = { };
@@ -438,19 +435,19 @@ struct GstD3D12H264EncPrivate
       DEFAULT_SLICE_MODE;
   guint selected_ref_frames = 0;
   D3D12_VIDEO_ENCODER_CODEC_PICTURE_CONTROL_SUPPORT_H264 pic_ctrl_support = { };
+  bool use_ref_idx_override = false;
 
   /* properties */
   gboolean aud = DEFAULT_AUD;
 
   /* gop struct related */
   guint gop_size = DEFAULT_GOP_SIZE;
+  guint bframes = 0;
   guint ref_frames = DEFAULT_REF_FRAMES;
-  gboolean gop_updated = FALSE;
 
   /* rate control config */
   D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE rc_mode = DEFAULT_RATE_CONTROL;
   gboolean frame_analysis = DEFAULT_FRAME_ANALYSIS;
-  gboolean rc_flag_updated = FALSE;
   guint bitrate = DEFAULT_BITRATE;
   guint max_bitrate = DEFAULT_MAX_BITRATE;
   guint qvbr_quality = DEFAULT_QVBR_QUALITY;
@@ -460,13 +457,11 @@ struct GstD3D12H264EncPrivate
   guint qp_i = DEFAULT_CQP;
   guint qp_p = DEFAULT_CQP;
   guint qp_b = DEFAULT_CQP;
-  gboolean rc_updated = FALSE;
 
   /* slice mode */
   D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE slice_mode =
       DEFAULT_SLICE_MODE;
   guint slice_partition = DEFAULT_SLICE_PARTITION;
-  gboolean slice_updated = FALSE;
 
   GstD3D12EncoderSeiInsertMode cc_insert = DEFAULT_CC_INSERT;
 };
@@ -505,19 +500,22 @@ static void gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
 static void gst_d3d12_h264_enc_get_property (GObject * object, guint prop_id,
     GValue * value, GParamSpec * pspec);
 
-static gboolean gst_d3d12_h264_enc_start (GstVideoEncoder * encoder);
 static gboolean gst_d3d12_h264_enc_stop (GstVideoEncoder * encoder);
 static gboolean gst_d3d12_h264_enc_transform_meta (GstVideoEncoder * encoder,
     GstVideoCodecFrame * frame, GstMeta * meta);
 static gboolean gst_d3d12_h264_enc_new_sequence (GstD3D12Encoder * encoder,
     ID3D12VideoDevice * video_device, GstVideoCodecState * state,
     GstD3D12EncoderConfig * config);
+static gboolean gst_d3d12_h264_enc_check_reconfigure (GstD3D12Encoder * encoder,
+    ID3D12VideoDevice * video_device, GstD3D12EncoderConfig * config,
+    D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS * seq_flags,
+    gboolean * level_changed);
 static gboolean gst_d3d12_h264_enc_start_frame (GstD3D12Encoder * encoder,
-    ID3D12VideoDevice * video_device, GstVideoCodecFrame * frame,
+    const GstD3D12EncoderFrame * enc_frame,
     D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC * seq_ctrl,
     D3D12_VIDEO_ENCODER_PICTURE_CONTROL_DESC * picture_ctrl,
     D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE * recon_pic,
-    GstD3D12EncoderConfig * config, gboolean * need_new_session);
+    const GstD3D12EncoderConfig * config);
 static gboolean gst_d3d12_h264_enc_end_frame (GstD3D12Encoder * encoder);
 static guint64 gst_d3d12_h264_enc_get_bitstream_size (GstD3D12Encoder * encoder,
     const GstD3D12EncoderConfig * config);
@@ -624,7 +622,7 @@ gst_d3d12_h264_enc_class_init (GstD3D12H264EncClass * klass, gpointer data)
           "Constant QP value for P frames. Used for \"cqp\" rate control",
           1, 51, DEFAULT_CQP, rw_params));
 
-  g_object_class_install_property (object_class, PROP_QP_I,
+  g_object_class_install_property (object_class, PROP_QP_B,
       g_param_spec_uint ("qp-b", "QP B",
           "Constant QP value for B frames. Used for \"cqp\" rate control",
           1, 51, DEFAULT_CQP, rw_params));
@@ -645,6 +643,18 @@ gst_d3d12_h264_enc_class_init (GstD3D12H264EncClass * klass, gpointer data)
       g_param_spec_enum ("cc-insert", "Closed Caption Insert",
           "Closed Caption insert mode", GST_TYPE_D3D12_ENCODER_SEI_INSERT_MODE,
           DEFAULT_CC_INSERT, rw_params));
+
+  /**
+   * GstD3D12H264Enc:b-frames:
+   *
+   * Maximum number of consecutive non-reference B-frames.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_BFRAMES,
+      g_param_spec_uint ("b-frames", "B-Frames",
+          "Maximum number of consecutive B-frames", 0, 16, 0,
+          (GParamFlags) (rw_params | GST_PARAM_MUTABLE_READY)));
 
   std::string long_name = "Direct3D12 H.264 " + std::string (cdata->description)
       + " Encoder";
@@ -668,7 +678,6 @@ gst_d3d12_h264_enc_class_init (GstD3D12H264EncClass * klass, gpointer data)
   gst_caps_unref (doc_caps);
   gst_element_class_add_pad_template (element_class, pad_templ);
 
-  encoder_class->start = GST_DEBUG_FUNCPTR (gst_d3d12_h264_enc_start);
   encoder_class->stop = GST_DEBUG_FUNCPTR (gst_d3d12_h264_enc_stop);
   encoder_class->transform_meta =
       GST_DEBUG_FUNCPTR (gst_d3d12_h264_enc_transform_meta);
@@ -679,6 +688,8 @@ gst_d3d12_h264_enc_class_init (GstD3D12H264EncClass * klass, gpointer data)
   d3d12enc_class->vendor_id = cdata->vendor_id;
   d3d12enc_class->new_sequence =
       GST_DEBUG_FUNCPTR (gst_d3d12_h264_enc_new_sequence);
+  d3d12enc_class->reconfigure =
+      GST_DEBUG_FUNCPTR (gst_d3d12_h264_enc_check_reconfigure);
   d3d12enc_class->start_frame =
       GST_DEBUG_FUNCPTR (gst_d3d12_h264_enc_start_frame);
   d3d12enc_class->end_frame = GST_DEBUG_FUNCPTR (gst_d3d12_h264_enc_end_frame);
@@ -719,7 +730,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
       auto gop_size = g_value_get_uint (value);
       if (gop_size != priv->gop_size) {
         priv->gop_size = gop_size;
-        priv->gop_updated = TRUE;
+        priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_GOP;
       }
       break;
     }
@@ -728,7 +739,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
       auto ref_frames = g_value_get_uint (value);
       if (ref_frames != priv->ref_frames) {
         priv->ref_frames = ref_frames;
-        priv->gop_updated = TRUE;
+        priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_GOP;
       }
       break;
     }
@@ -737,7 +748,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
       auto frame_analysis = g_value_get_boolean (value);
       if (frame_analysis != priv->frame_analysis) {
         priv->frame_analysis = frame_analysis;
-        priv->rc_updated = TRUE;
+        priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -747,7 +758,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
           g_value_get_enum (value);
       if (mode != priv->rc_mode) {
         priv->rc_mode = mode;
-        priv->rc_updated = TRUE;
+        priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -760,7 +771,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
       if (bitrate != priv->bitrate) {
         priv->bitrate = bitrate;
         if (priv->selected_rc_mode != D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -775,7 +786,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
         switch (priv->selected_rc_mode) {
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-            priv->rc_updated = TRUE;
+            priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
             break;
           default:
             break;
@@ -790,7 +801,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
         priv->qvbr_quality = qvbr_quality;
         if (priv->selected_rc_mode ==
             D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR) {
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
         }
       }
       break;
@@ -804,7 +815,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-            priv->rc_updated = TRUE;
+            priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
             break;
           default:
             break;
@@ -821,7 +832,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-            priv->rc_updated = TRUE;
+            priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
             break;
           default:
             break;
@@ -838,7 +849,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-            priv->rc_updated = TRUE;
+            priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
             break;
           default:
             break;
@@ -852,7 +863,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
       if (qp_i != priv->qp_i) {
         priv->qp_i = qp_i;
         if (priv->selected_rc_mode == D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -862,7 +873,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
       if (qp_p != priv->qp_p) {
         priv->qp_p = qp_p;
         if (priv->selected_rc_mode == D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -872,7 +883,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
       if (qp_b != priv->qp_b) {
         priv->qp_b = qp_b;
         if (priv->selected_rc_mode == D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -883,7 +894,7 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
       if (slice_mode != priv->slice_mode) {
         priv->slice_mode = slice_mode;
         if (priv->selected_slice_mode != slice_mode)
-          priv->slice_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_SLICE;
       }
       break;
     }
@@ -894,13 +905,16 @@ gst_d3d12_h264_enc_set_property (GObject * object, guint prop_id,
         priv->slice_partition = slice_partition;
         if (priv->selected_slice_mode !=
             D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME) {
-          priv->slice_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_SLICE;
         }
       }
       break;
     }
     case PROP_CC_INSERT:
       priv->cc_insert = (GstD3D12EncoderSeiInsertMode) g_value_get_enum (value);
+      break;
+    case PROP_BFRAMES:
+      priv->bframes = g_value_get_uint (value);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -965,7 +979,7 @@ gst_d3d12_h264_enc_get_property (GObject * object, guint prop_id,
       g_value_set_uint (value, priv->qp_p);
       break;
     case PROP_QP_B:
-      g_value_set_uint (value, priv->qp_p);
+      g_value_set_uint (value, priv->qp_b);
       break;
     case PROP_SLICE_MODE:
       g_value_set_enum (value, priv->slice_mode);
@@ -976,23 +990,13 @@ gst_d3d12_h264_enc_get_property (GObject * object, guint prop_id,
     case PROP_CC_INSERT:
       g_value_set_enum (value, priv->cc_insert);
       break;
+    case PROP_BFRAMES:
+      g_value_set_uint (value, priv->bframes);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
   }
-}
-
-static gboolean
-gst_d3d12_h264_enc_start (GstVideoEncoder * encoder)
-{
-  auto self = GST_D3D12_H264_ENC (encoder);
-  auto priv = self->priv;
-
-  GST_DEBUG_OBJECT (self, "Start");
-
-  priv->display_order = 0;
-
-  return GST_VIDEO_ENCODER_CLASS (parent_class)->start (encoder);
 }
 
 static gboolean
@@ -1028,6 +1032,43 @@ gst_d3d12_h264_enc_transform_meta (GstVideoEncoder * encoder,
       frame, meta);
 }
 
+/* Indexed by D3D12_VIDEO_ENCODER_LEVELS_H264, in increasing level order.
+ * The bitstream level_idc of 1b is smaller than that of level 1. */
+static const guint8 level_map[] = {
+  GST_H264_LEVEL_L1, GST_H264_LEVEL_L1B, GST_H264_LEVEL_L1_1,
+  GST_H264_LEVEL_L1_2, GST_H264_LEVEL_L1_3, GST_H264_LEVEL_L2,
+  GST_H264_LEVEL_L2_1, GST_H264_LEVEL_L2_2, GST_H264_LEVEL_L3,
+  GST_H264_LEVEL_L3_1, GST_H264_LEVEL_L3_2, GST_H264_LEVEL_L4,
+  GST_H264_LEVEL_L4_1, GST_H264_LEVEL_L4_2, GST_H264_LEVEL_L5,
+  GST_H264_LEVEL_L5_1, GST_H264_LEVEL_L5_2, GST_H264_LEVEL_L6,
+  GST_H264_LEVEL_L6_1, GST_H264_LEVEL_L6_2
+};
+
+static gboolean
+gst_d3d12_h264_enc_select_level (GstD3D12H264Enc * self,
+    const GstD3D12EncoderConfig * config)
+{
+  auto priv = self->priv;
+  const auto & fps = config->rate_control.TargetFrameRate;
+  auto bitrate = config->GetMaxBitrate ();
+  auto limits = gst_codec_utils_h264_get_level_limits (config->resolution.Width,
+      config->resolution.Height, fps.Numerator, fps.Denominator,
+      (guint) MIN (bitrate, G_MAXUINT), priv->selected_ref_frames,
+      priv->selected_profile);
+  if (!limits || priv->level_h264 > D3D12_VIDEO_ENCODER_LEVELS_H264_62)
+    return FALSE;
+
+  for (guint i = 0; i < G_N_ELEMENTS (level_map); i++) {
+    if (level_map[i] == limits->level_idc) {
+      priv->level_h264 = MAX (priv->level_h264,
+          (D3D12_VIDEO_ENCODER_LEVELS_H264) i);
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
 static gboolean
 gst_d3d12_h264_enc_build_sps (GstD3D12H264Enc * self, const GstVideoInfo * info,
     const D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC * resolution,
@@ -1038,29 +1079,6 @@ gst_d3d12_h264_enc_build_sps (GstD3D12H264Enc * self, const GstVideoInfo * info,
   guint coded_width = GST_ROUND_UP_16 (resolution->Width);
   guint coded_height = GST_ROUND_UP_16 (resolution->Height);
   /* *INDENT-OFF* */
-  static const std::unordered_map<D3D12_VIDEO_ENCODER_LEVELS_H264, guint8>
-      level_map = {
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_1, GST_H264_LEVEL_L1},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_1b, GST_H264_LEVEL_L1B},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_11, GST_H264_LEVEL_L1_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_12, GST_H264_LEVEL_L1_2},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_13, GST_H264_LEVEL_L1_3},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_2, GST_H264_LEVEL_L2},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_21, GST_H264_LEVEL_L2_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_22, GST_H264_LEVEL_L2_2},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_3, GST_H264_LEVEL_L3},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_31, GST_H264_LEVEL_L3_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_32, GST_H264_LEVEL_L3_2},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_4, GST_H264_LEVEL_L4},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_41, GST_H264_LEVEL_L4_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_42, GST_H264_LEVEL_L4_2},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_5, GST_H264_LEVEL_L5},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_51, GST_H264_LEVEL_L5_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_52, GST_H264_LEVEL_L5_2},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_6, GST_H264_LEVEL_L6},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_61, GST_H264_LEVEL_L6_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_H264_62, GST_H264_LEVEL_L6_2},
-  };
   static const std::array<std::pair<gint, gint>, 17> par_map {{
     {0, 0},
     {1, 1},
@@ -1094,14 +1112,23 @@ gst_d3d12_h264_enc_build_sps (GstD3D12H264Enc * self, const GstVideoInfo * info,
     case GST_H264_PROFILE_MAIN:
       sps.constraint_set1_flag = 1;
       break;
+    case GST_H264_PROFILE_HIGH:
+      sps.constraint_set4_flag = priv->constraint_set4;
+      sps.constraint_set5_flag = priv->constraint_set5;
+      break;
     default:
       break;
   }
 
-  if (priv->level_h264 == D3D12_VIDEO_ENCODER_LEVELS_H264_1b)
+  sps.level_idc = level_map[priv->level_h264];
+  /* Baseline and Main signal Level 1b using level_idc 11 and constraint_set3 */
+  if (sps.level_idc == GST_H264_LEVEL_L1B &&
+      (sps.profile_idc == GST_H264_PROFILE_BASELINE ||
+          sps.profile_idc == GST_H264_PROFILE_MAIN)) {
+    sps.level_idc = GST_H264_LEVEL_L1_1;
     sps.constraint_set3_flag = 1;
+  }
 
-  sps.level_idc = level_map.at (priv->level_h264);
   /* d3d12 supports only 4:2:0 encoding */
   sps.chroma_format_idc = 1;
   sps.separate_colour_plane_flag = 0;
@@ -1134,6 +1161,17 @@ gst_d3d12_h264_enc_build_sps (GstD3D12H264Enc * self, const GstVideoInfo * info,
 
   sps.vui_parameters_present_flag = 1;
   auto & vui = sps.vui_parameters;
+
+  /* Signal num_reorder_frames to avoid unnecessary decoder latency */
+  vui.bitstream_restriction_flag = 1;
+  vui.motion_vectors_over_pic_boundaries_flag = 1;
+  vui.max_bytes_per_pic_denom = 0;
+  vui.max_bits_per_mb_denom = 0;
+  vui.log2_max_mv_length_horizontal = 16;
+  vui.log2_max_mv_length_vertical = 16;
+  vui.num_reorder_frames = priv->gop_struct_h264.PPicturePeriod > 1 ? 1 : 0;
+  vui.max_dec_frame_buffering = num_ref;
+
   const auto colorimetry = &info->colorimetry;
 
   if (info->par_n > 0 && info->par_d > 0) {
@@ -1171,7 +1209,7 @@ gst_d3d12_h264_enc_build_sps (GstD3D12H264Enc * self, const GstVideoInfo * info,
     vui.time_scale = 2 * (guint) info->fps_n;
   }
 
-  /* TODO: pic_struct_present_flag = 1 for picture timeing SEI */
+  vui.pic_struct_present_flag = GST_VIDEO_INFO_IS_INTERLACED (info);
 
   guint nal_size = G_N_ELEMENTS (sps_buf);
   GstH264BitWriterResult write_ret =
@@ -1199,10 +1237,9 @@ gst_d3d12_h264_enc_build_pps (GstD3D12H264Enc * self, guint num_ref)
 {
   auto priv = self->priv;
 
-  /* Driver does not seem to use num_ref_idx_active_override_flag.
-   * Needs multiple PPS to signal ref pics */
-  /* TODO: make more PPS for L1 ref pics */
-  guint num_pps = MAX (1, num_ref);
+  /* Without slice header overrides we need one PPS per L0 reference count.
+   * B-frames use a single L1 reference. */
+  guint num_pps = priv->use_ref_idx_override ? 1 : MAX (1, num_ref);
   priv->pps.resize (num_pps);
   for (size_t i = 0; i < priv->pps.size (); i++) {
     guint8 pps_buf[1024] = { 0, };
@@ -1213,9 +1250,8 @@ gst_d3d12_h264_enc_build_pps (GstD3D12H264Enc * self, guint num_ref)
 
     pps.id = i;
     pps.sequence = &priv->sps.sps;
-    if ((priv->config_h264.ConfigurationFlags &
-            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_ENABLE_CABAC_ENCODING)
-        != 0) {
+    if (has_flag (priv->config_h264.ConfigurationFlags,
+            CODEC_CONFIG_FLAG (H264, ENABLE_CABAC_ENCODING))) {
       pps.entropy_coding_mode_flag = 1;
     } else {
       pps.entropy_coding_mode_flag = 0;
@@ -1231,17 +1267,15 @@ gst_d3d12_h264_enc_build_pps (GstD3D12H264Enc * self, guint num_ref)
     pps.pic_init_qs_minus26 = 0;
     pps.chroma_qp_index_offset = 0;
     pps.deblocking_filter_control_present_flag = 1;
-    if ((priv->config_h264.ConfigurationFlags &
-            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_USE_CONSTRAINED_INTRAPREDICTION)
-        != 0) {
+    if (has_flag (priv->config_h264.ConfigurationFlags,
+            CODEC_CONFIG_FLAG (H264, USE_CONSTRAINED_INTRAPREDICTION))) {
       pps.constrained_intra_pred_flag = 1;
     } else {
       pps.constrained_intra_pred_flag = 0;
     }
     pps.redundant_pic_cnt_present_flag = 0;
-    if ((priv->config_h264.ConfigurationFlags &
-            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_USE_ADAPTIVE_8x8_TRANSFORM)
-        != 0) {
+    if (has_flag (priv->config_h264.ConfigurationFlags,
+            CODEC_CONFIG_FLAG (H264, USE_ADAPTIVE_8x8_TRANSFORM))) {
       /* double check. This is not allowed for baseline and main profiles */
       pps.transform_8x8_mode_flag = 1;
     } else {
@@ -1292,7 +1326,6 @@ gst_d3d12_h264_enc_get_max_ref_frames (GstD3D12H264Enc * self)
     GST_INFO_OBJECT (self, "User requested all-intra coding");
     ref_frames = 0;
   } else {
-    /* TODO: at least 2 ref frames if B frame is enabled */
     if (ref_frames != 0)
       ref_frames = MIN (ref_frames, max_ref_frames);
     else
@@ -1309,7 +1342,7 @@ gst_d3d12_h264_enc_update_gop (GstD3D12H264Enc * self,
 {
   auto priv = self->priv;
 
-  if (seq_flags && !priv->gop_updated)
+  if (seq_flags && !has_flag (priv->dirty_flags, GST_D3D12_ENCODER_DIRTY_GOP))
     return TRUE;
 
   auto ref_frames = gst_d3d12_h264_enc_get_max_ref_frames (self);
@@ -1317,11 +1350,20 @@ gst_d3d12_h264_enc_update_gop (GstD3D12H264Enc * self,
   if (ref_frames == 0)
     gop_size = 1;
 
+  auto bframes = gst_d3d12_encoder_reset_gop (GST_D3D12_ENCODER (self),
+      gop_size);
+  if (bframes) {
+    /* Keep both anchors in the DPB while encoding the intervening B-frames. */
+    ref_frames = MAX (ref_frames, 2u);
+    ref_frames =
+        MIN (ref_frames, priv->pic_ctrl_support.MaxL0ReferencesForB + 1);
+  }
+
   auto prev_gop_struct = priv->gop.GetGopStruct ();
   auto prev_ref_frames = priv->selected_ref_frames;
 
   priv->selected_ref_frames = ref_frames;
-  priv->gop.Init (gop_size);
+  priv->gop.Init (gop_size, bframes);
   priv->gop_struct_h264 = priv->gop.GetGopStruct ();
 
   if (seq_flags) {
@@ -1343,8 +1385,6 @@ gst_d3d12_h264_enc_update_gop (GstD3D12H264Enc * self,
       priv->gop_struct_h264.log2_max_frame_num_minus4,
       priv->gop_struct_h264.log2_max_pic_order_cnt_lsb_minus4);
 
-  priv->gop_updated = FALSE;
-
   return TRUE;
 }
 
@@ -1362,12 +1402,11 @@ gst_d3d12_h264_enc_update_rate_control (GstD3D12H264Enc * self,
     D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP,
   };
 
-  if (seq_flags && !priv->rc_updated)
+  if (seq_flags && !has_flag (priv->dirty_flags, GST_D3D12_ENCODER_DIRTY_RC))
     return TRUE;
 
   GstD3D12EncoderConfig prev_config = *config;
 
-  config->rate_control.Flags = D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_NONE;
   UINT64 bitrate = priv->bitrate;
   if (bitrate == 0)
     bitrate = DEFAULT_BITRATE;
@@ -1502,8 +1541,6 @@ gst_d3d12_h264_enc_update_rate_control (GstD3D12H264Enc * self,
     }
   }
 
-  priv->rc_updated = FALSE;
-
   return TRUE;
 }
 
@@ -1511,11 +1548,12 @@ static gboolean
 gst_d3d12_h264_enc_update_slice (GstD3D12H264Enc * self,
     ID3D12VideoDevice * video_device, GstD3D12EncoderConfig * config,
     D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS * seq_flags,
+    const D3D12_VIDEO_ENCODER_LEVEL_SETTING & level,
     D3D12_VIDEO_ENCODER_SUPPORT_FLAGS * support_flags)
 {
   auto priv = self->priv;
 
-  if (seq_flags && !priv->slice_updated)
+  if (seq_flags && !has_flag (priv->dirty_flags, GST_D3D12_ENCODER_DIRTY_SLICE))
     return TRUE;
 
   auto encoder = GST_D3D12_ENCODER (self);
@@ -1557,7 +1595,7 @@ gst_d3d12_h264_enc_update_slice (GstD3D12H264Enc * self,
         feature_layout = { };
     feature_layout.Codec = D3D12_VIDEO_ENCODER_CODEC_H264;
     feature_layout.Profile = config->profile_desc;
-    feature_layout.Level = config->level;
+    feature_layout.Level = level;
     feature_layout.SubregionMode = priv->slice_mode;
     hr = video_device->CheckFeatureSupport
         (D3D12_FEATURE_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE,
@@ -1569,7 +1607,7 @@ gst_d3d12_h264_enc_update_slice (GstD3D12H264Enc * self,
       hr = video_device->CheckFeatureSupport
           (D3D12_FEATURE_VIDEO_ENCODER_SUPPORT, &support, sizeof (support));
       if (gst_d3d12_result (hr, encoder->device)
-          && CHECK_SUPPORT_FLAG (support.SupportFlags, GENERAL_SUPPORT_OK)
+          && has_flag (support.SupportFlags, SUPPORT_FLAG (GENERAL_SUPPORT_OK))
           && support.ValidationFlags == D3D12_VIDEO_ENCODER_VALIDATION_FLAG_NONE
           && limits.MaxSubregionsNumber > 1
           && limits.SubregionBlockPixelsSize > 0) {
@@ -1678,8 +1716,6 @@ gst_d3d12_h264_enc_update_slice (GstD3D12H264Enc * self,
         D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_SUBREGION_LAYOUT_CHANGE;
   }
 
-  priv->slice_updated = FALSE;
-
   return TRUE;
 }
 
@@ -1690,6 +1726,10 @@ gst_d3d12_h264_enc_reconfigure (GstD3D12H264Enc * self,
 {
   auto encoder = GST_D3D12_ENCODER (self);
   auto priv = self->priv;
+
+  if (seq_flags && priv->dirty_flags == GST_D3D12_ENCODER_DIRTY_NONE)
+    return TRUE;
+
   auto prev_config = *config;
   auto prev_level = priv->level_h264;
 
@@ -1701,9 +1741,12 @@ gst_d3d12_h264_enc_reconfigure (GstD3D12H264Enc * self,
     return FALSE;
   }
 
+  config->rate_control.Flags = D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_NONE;
+
   D3D12_FEATURE_DATA_VIDEO_ENCODER_SUPPORT support = { };
   D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOLUTION_SUPPORT_LIMITS limits = { };
   D3D12_VIDEO_ENCODER_PROFILE_H264 suggested_profile = priv->profile_h264;
+  D3D12_VIDEO_ENCODER_LEVELS_H264 suggested_level;
 
   support.Codec = D3D12_VIDEO_ENCODER_CODEC_H264;
   support.InputFormat = DXGI_FORMAT_NV12;
@@ -1719,7 +1762,8 @@ gst_d3d12_h264_enc_reconfigure (GstD3D12H264Enc * self,
   support.pResolutionDependentSupport = &limits;
   support.SuggestedProfile.DataSize = sizeof (suggested_profile);
   support.SuggestedProfile.pH264Profile = &suggested_profile;
-  support.SuggestedLevel = config->level;
+  support.SuggestedLevel.DataSize = sizeof (suggested_level);
+  support.SuggestedLevel.pH264LevelSetting = &suggested_level;
 
   auto hr = video_device->CheckFeatureSupport
       (D3D12_FEATURE_VIDEO_ENCODER_SUPPORT, &support, sizeof (support));
@@ -1727,31 +1771,22 @@ gst_d3d12_h264_enc_reconfigure (GstD3D12H264Enc * self,
   /* This is our minimum/simplest configuration
    * TODO: negotiate again depending on validation flags */
   if (!gst_d3d12_result (hr, encoder->device) ||
-      !CHECK_SUPPORT_FLAG (support.SupportFlags, GENERAL_SUPPORT_OK) ||
+      !has_flag (support.SupportFlags, SUPPORT_FLAG (GENERAL_SUPPORT_OK)) ||
       (support.ValidationFlags != D3D12_VIDEO_ENCODER_VALIDATION_FLAG_NONE)) {
     GST_ERROR_OBJECT (self, "Couldn't query encoder support");
     return FALSE;
   }
 
   /* Update rate control flags based on support flags */
-  if (priv->frame_analysis) {
-    if (CHECK_SUPPORT_FLAG (support.SupportFlags,
-            RATE_CONTROL_FRAME_ANALYSIS_AVAILABLE)) {
-      GST_INFO_OBJECT (self, "Frame analysis is enabled as requested");
-      config->rate_control.Flags |=
-          D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_FRAME_ANALYSIS;
-    } else {
-      GST_INFO_OBJECT (self, "Frame analysis is not supported");
-    }
-  }
+  config->frame_analysis = priv->frame_analysis;
 
   if (priv->qp_init > 0) {
     switch (priv->selected_rc_mode) {
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-        if (CHECK_SUPPORT_FLAG (support.SupportFlags,
-                RATE_CONTROL_INITIAL_QP_AVAILABLE)) {
+        if (has_flag (support.SupportFlags,
+                SUPPORT_FLAG (RATE_CONTROL_INITIAL_QP_AVAILABLE))) {
           GST_INFO_OBJECT (self, "Initial QP %d is enabled as requested",
               priv->qp_init);
           config->rate_control.Flags |=
@@ -1770,8 +1805,8 @@ gst_d3d12_h264_enc_reconfigure (GstD3D12H264Enc * self,
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-        if (CHECK_SUPPORT_FLAG (support.SupportFlags,
-                RATE_CONTROL_ADJUSTABLE_QP_RANGE_AVAILABLE)) {
+        if (has_flag (support.SupportFlags,
+                SUPPORT_FLAG (RATE_CONTROL_ADJUSTABLE_QP_RANGE_AVAILABLE))) {
           GST_INFO_OBJECT (self, "QP range [%d, %d] is enabled as requested",
               priv->qp_min, priv->qp_max);
           config->rate_control.Flags |=
@@ -1786,7 +1821,8 @@ gst_d3d12_h264_enc_reconfigure (GstD3D12H264Enc * self,
   }
 
   if (seq_flags) {
-    if (prev_config.rate_control.Flags != config->rate_control.Flags) {
+    if (prev_config.frame_analysis != config->frame_analysis ||
+        prev_config.rate_control.Flags != config->rate_control.Flags) {
       GST_DEBUG_OBJECT (self, "Rate control flag updated");
       *seq_flags |=
           D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_RATE_CONTROL_CHANGE;
@@ -1794,26 +1830,38 @@ gst_d3d12_h264_enc_reconfigure (GstD3D12H264Enc * self,
   }
 
   if (!gst_d3d12_h264_enc_update_slice (self, video_device, config,
-          seq_flags, &support.SupportFlags)) {
+          seq_flags, support.SuggestedLevel, &support.SupportFlags)) {
     return FALSE;
   }
 
   config->support_flags = support.SupportFlags;
+  gst_d3d12_encoder_configure_rate_control (encoder, &support,
+      priv->selected_slice_mode, seq_flags);
 
-  bool gop_updated = !seq_flags ||
-      (*seq_flags &
-      D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_GOP_SEQUENCE_CHANGE) != 0;
+  if (!seq_flags ||
+      *seq_flags != D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE) {
+    /* Avoid restarting the session when the bitrate decreases. */
+    if (seq_flags)
+      priv->level_h264 = MAX (priv->level_h264, prev_level);
+
+    if (!gst_d3d12_h264_enc_select_level (self, config)) {
+      GST_ERROR_OBJECT (self, "Couldn't select H.264 level");
+      return FALSE;
+    }
+  }
+
+  bool gop_updated = !seq_flags || has_flag (*seq_flags,
+      D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_GOP_SEQUENCE_CHANGE);
 
   if (gop_updated || priv->level_h264 != prev_level) {
-    priv->gop.ForceKeyUnit ();
     gst_d3d12_h264_enc_build_sps (self, &priv->info, &config->resolution,
         priv->selected_ref_frames);
     gst_d3d12_h264_enc_build_pps (self, priv->selected_ref_frames);
   }
 
   if (gop_updated) {
-    bool array_of_textures = !CHECK_SUPPORT_FLAG (config->support_flags,
-        RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS);
+    bool array_of_textures = !has_flag (config->support_flags,
+        SUPPORT_FLAG (RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS));
     auto dpb = std::make_unique < GstD3D12H264EncDpb > (encoder->device,
         config->resolution.Width, config->resolution.Height,
         priv->selected_ref_frames,
@@ -1828,6 +1876,8 @@ gst_d3d12_h264_enc_reconfigure (GstD3D12H264Enc * self,
     priv->dpb = nullptr;
     priv->dpb = std::move (dpb);
   }
+
+  priv->dirty_flags = GST_D3D12_ENCODER_DIRTY_NONE;
 
   return TRUE;
 }
@@ -1874,48 +1924,36 @@ gst_d3d12_h264_enc_new_sequence (GstD3D12Encoder * encoder,
 
   config->encoder_format = DXGI_FORMAT_NV12;
 
-  priv->selected_profile = GST_H264_PROFILE_MAIN;
-  priv->profile_h264 = D3D12_VIDEO_ENCODER_PROFILE_H264_MAIN;
-
+  const gchar *profile_str = "main";
   auto allowed_caps =
       gst_pad_get_allowed_caps (GST_VIDEO_ENCODER_SRC_PAD (encoder));
-  if (allowed_caps && !gst_caps_is_any (allowed_caps)) {
+  if (allowed_caps && !gst_caps_is_any (allowed_caps) &&
+      !gst_caps_is_empty (allowed_caps)) {
     allowed_caps = gst_caps_fixate (gst_caps_make_writable (allowed_caps));
     auto s = gst_caps_get_structure (allowed_caps, 0);
-    auto profile_str = gst_structure_get_string (s, "profile");
-    if (g_strcmp0 (profile_str, "high") == 0) {
-      priv->selected_profile = GST_H264_PROFILE_HIGH;
-      priv->profile_h264 = D3D12_VIDEO_ENCODER_PROFILE_H264_HIGH;
-    } else if (g_strcmp0 (profile_str, "constrained-baseline") == 0) {
-      priv->selected_profile = GST_H264_PROFILE_BASELINE;
-      priv->profile_h264 = D3D12_VIDEO_ENCODER_PROFILE_H264_MAIN;
-    } else {
-      priv->selected_profile = GST_H264_PROFILE_MAIN;
-      priv->profile_h264 = D3D12_VIDEO_ENCODER_PROFILE_H264_MAIN;
-    }
+    auto profile = gst_structure_get_string (s, "profile");
+    if (profile)
+      profile_str = profile;
   }
 
-  gst_clear_caps (&allowed_caps);
+  priv->constraint_set5 = g_str_equal (profile_str, "constrained-high");
+  priv->constraint_set4 = priv->constraint_set5 ||
+      g_str_equal (profile_str, "progressive-high");
 
-  const gchar *profile_str = nullptr;
-  switch (priv->selected_profile) {
-    case GST_H264_PROFILE_BASELINE:
-      profile_str = "constrained-baseline";
-      break;
-    case GST_H264_PROFILE_MAIN:
-      profile_str = "main";
-      break;
-    case GST_H264_PROFILE_HIGH:
-      profile_str = "high";
-      break;
-    default:
-      g_assert_not_reached ();
-      break;
+  if (strstr (profile_str, "high")) {
+    priv->selected_profile = GST_H264_PROFILE_HIGH;
+    priv->profile_h264 = D3D12_VIDEO_ENCODER_PROFILE_H264_HIGH;
+  } else {
+    priv->selected_profile = g_str_equal (profile_str, "constrained-baseline") ?
+        GST_H264_PROFILE_BASELINE : GST_H264_PROFILE_MAIN;
+    priv->profile_h264 = D3D12_VIDEO_ENCODER_PROFILE_H264_MAIN;
   }
 
   auto caps = gst_caps_new_simple ("video/x-h264",
       "alignment", G_TYPE_STRING, "au", "profile", G_TYPE_STRING, profile_str,
       "stream-format", G_TYPE_STRING, "byte-stream", nullptr);
+  gst_clear_caps (&allowed_caps);
+
   auto output_state =
       gst_video_encoder_set_output_state (GST_VIDEO_ENCODER (self), caps,
       state);
@@ -1936,6 +1974,32 @@ gst_d3d12_h264_enc_new_sequence (GstD3D12Encoder * encoder,
     return FALSE;
   }
 
+  D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_H264 codec_support = { };
+  D3D12_FEATURE_DATA_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT feature = { };
+  feature.Codec = D3D12_VIDEO_ENCODER_CODEC_H264;
+  feature.Profile = feature_pic_ctrl.Profile;
+  feature.CodecSupportLimits.DataSize = sizeof (codec_support);
+  feature.CodecSupportLimits.pH264Support = &codec_support;
+  hr = video_device->CheckFeatureSupport
+      (D3D12_FEATURE_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT,
+      &feature, sizeof (feature));
+  priv->use_ref_idx_override = SUCCEEDED (hr) && feature.IsSupported &&
+      has_flag (codec_support.SupportFlags,
+      CODEC_SUPPORT_FLAG (H264,
+          NUM_REF_IDX_ACTIVE_OVERRIDE_FLAG_SLICE_SUPPORT));
+
+  if (priv->bframes) {
+    const auto & support = priv->pic_ctrl_support;
+    if (priv->selected_profile == GST_H264_PROFILE_BASELINE ||
+        priv->constraint_set5 || !support.MaxL0ReferencesForP ||
+        !support.MaxL0ReferencesForB || !support.MaxL1ReferencesForB ||
+        support.MaxDPBCapacity < 2) {
+      GST_WARNING_OBJECT (self, "B-frames not supported, disabling");
+    } else {
+      config->max_bframes = priv->bframes;
+    }
+  }
+
   if (info->fps_n > 0 && info->fps_d > 0) {
     config->rate_control.TargetFrameRate.Numerator = info->fps_n;
     config->rate_control.TargetFrameRate.Denominator = info->fps_d;
@@ -1944,8 +2008,7 @@ gst_d3d12_h264_enc_new_sequence (GstD3D12Encoder * encoder,
     config->rate_control.TargetFrameRate.Denominator = 1;
   }
 
-  priv->config_h264.ConfigurationFlags =
-      D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_NONE;
+  priv->config_h264.ConfigurationFlags = CODEC_CONFIG_FLAG (H264, NONE);
   priv->config_h264.DirectModeConfig =
       D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_DIRECT_MODES_DISABLED;
   priv->config_h264.DisableDeblockingFilterConfig =
@@ -1953,7 +2016,7 @@ gst_d3d12_h264_enc_new_sequence (GstD3D12Encoder * encoder,
 
   if (priv->selected_profile != GST_H264_PROFILE_BASELINE) {
     priv->config_h264.ConfigurationFlags |=
-        D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_ENABLE_CABAC_ENCODING;
+        CODEC_CONFIG_FLAG (H264, ENABLE_CABAC_ENCODING);
   }
 
   return gst_d3d12_h264_enc_reconfigure (self, video_device, config, nullptr);
@@ -1961,7 +2024,7 @@ gst_d3d12_h264_enc_new_sequence (GstD3D12Encoder * encoder,
 
 static gboolean
 gst_d3d12_h264_enc_foreach_caption_meta (GstBuffer * buffer, GstMeta ** meta,
-    GArray * cc_sei)
+    GArray * sei_messages)
 {
   if ((*meta)->info->api != GST_VIDEO_CAPTION_META_API_TYPE)
     return TRUE;
@@ -1998,80 +2061,60 @@ gst_d3d12_h264_enc_foreach_caption_meta (GstBuffer * buffer, GstMeta ** meta,
 
   rud->data = data;
 
-  g_array_append_val (cc_sei, sei);
+  g_array_append_val (sei_messages, sei);
+
+  return TRUE;
+}
+
+static gboolean
+gst_d3d12_h264_enc_check_reconfigure (GstD3D12Encoder * encoder,
+    ID3D12VideoDevice * video_device, GstD3D12EncoderConfig * config,
+    D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS * seq_flags,
+    gboolean * level_changed)
+{
+  auto self = GST_D3D12_H264_ENC (encoder);
+  auto priv = self->priv;
+
+  std::lock_guard < std::mutex > lk (priv->prop_lock);
+  auto prev_level = priv->level_h264;
+  if (!gst_d3d12_h264_enc_reconfigure (self, video_device, config, seq_flags))
+    return FALSE;
+
+  *level_changed = priv->level_h264 != prev_level;
 
   return TRUE;
 }
 
 static gboolean
 gst_d3d12_h264_enc_start_frame (GstD3D12Encoder * encoder,
-    ID3D12VideoDevice * video_device, GstVideoCodecFrame * frame,
+    const GstD3D12EncoderFrame * enc_frame,
     D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC * seq_ctrl,
     D3D12_VIDEO_ENCODER_PICTURE_CONTROL_DESC * picture_ctrl,
     D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE * recon_pic,
-    GstD3D12EncoderConfig * config, gboolean * need_new_session)
+    const GstD3D12EncoderConfig * config)
 {
   auto self = GST_D3D12_H264_ENC (encoder);
   auto priv = self->priv;
+  auto frame = enc_frame->frame;
   static guint8 aud_data[] = {
     0x00, 0x00, 0x00, 0x01, 0x09, 0xf0
   };
 
-  *need_new_session = FALSE;
-
   std::lock_guard < std::mutex > lk (priv->prop_lock);
-  seq_ctrl->Flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE;
-
-  /* Reset GOP struct on force-keyunit */
-  if (GST_VIDEO_CODEC_FRAME_IS_FORCE_KEYFRAME (frame)) {
-    GST_DEBUG_OBJECT (self, "Force keyframe requested");
-    priv->gop.ForceKeyUnit ();
-  }
-
-  auto prev_level = priv->level_h264;
-  if (!gst_d3d12_h264_enc_reconfigure (self, video_device, config,
-          &seq_ctrl->Flags)) {
-    GST_ERROR_OBJECT (self, "Reconfigure failed");
-    return FALSE;
-  }
-
-  if (seq_ctrl->Flags != D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE) {
-    *need_new_session =
-        gst_d3d12_encoder_check_needs_new_session (config->support_flags,
-        seq_ctrl->Flags);
-  }
-
-  if (priv->level_h264 != prev_level)
-    *need_new_session = TRUE;
-
-  if (*need_new_session) {
-    seq_ctrl->Flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE;
-
-    GST_DEBUG_OBJECT (self, "Needs new session, forcing IDR");
-    priv->gop.ForceKeyUnit ();
-  }
-
-  priv->gop.FillPicCtrl (priv->pic_control_h264);
-
-  if (priv->pic_control_h264.FrameType ==
-      D3D12_VIDEO_ENCODER_FRAME_TYPE_H264_IDR_FRAME) {
-    GST_LOG_OBJECT (self, "Sync point at frame %" G_GUINT64_FORMAT,
-        priv->display_order);
-    GST_VIDEO_CODEC_FRAME_SET_SYNC_POINT (frame);
-  }
+  priv->gop.FillPicCtrl (enc_frame, priv->pic_control_h264);
 
   seq_ctrl->IntraRefreshConfig.Mode =
       D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE_NONE;
   seq_ctrl->IntraRefreshConfig.IntraRefreshDuration = 0;
-  seq_ctrl->RateControl = config->rate_control;
+  seq_ctrl->RateControl = config->effective_rate_control;
   seq_ctrl->PictureTargetResolution = config->resolution;
   seq_ctrl->SelectedLayoutMode = priv->selected_slice_mode;
   seq_ctrl->FrameSubregionsLayoutData = config->layout;
   seq_ctrl->CodecGopSequence = config->gop_struct;
 
   picture_ctrl->IntraRefreshFrameIndex = 0;
-  /* TODO: b frame can be non-reference picture */
-  picture_ctrl->Flags = priv->selected_ref_frames > 0 ?
+  picture_ctrl->Flags = priv->selected_ref_frames > 0 &&
+      enc_frame->type != GST_D3D12_ENCODER_FRAME_B ?
       D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_USED_AS_REFERENCE_PICTURE :
       D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_NONE;
   picture_ctrl->PictureControlCodecData.DataSize =
@@ -2081,19 +2124,31 @@ gst_d3d12_h264_enc_start_frame (GstD3D12Encoder * encoder,
   if (!priv->dpb->StartFrame (picture_ctrl->Flags ==
           D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_USED_AS_REFERENCE_PICTURE,
           &priv->pic_control_h264, recon_pic, &picture_ctrl->ReferenceFrames,
-          priv->display_order)) {
+          enc_frame->display_order)) {
     GST_ERROR_OBJECT (self, "Start frame failed");
     return FALSE;
   }
 
-  priv->display_order++;
+  auto & ctrl = priv->pic_control_h264;
 
-  priv->pic_control_h264.Flags =
-      D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA_H264_FLAG_NONE;
-  /* FIXME: count L1 too */
-  priv->pic_control_h264.pic_parameter_set_id =
-      priv->pic_control_h264.List0ReferenceFramesCount > 1 ?
-      priv->pic_control_h264.List0ReferenceFramesCount - 1 : 0;
+  /* A device may support two pictures in the DPB but only one L0
+   * reference for P-frames. Keep the most recent references. */
+  if (enc_frame->type == GST_D3D12_ENCODER_FRAME_P) {
+    auto & count = ctrl.List0ReferenceFramesCount;
+    count = MIN (count, priv->pic_ctrl_support.MaxL0ReferencesForP);
+  }
+
+  ctrl.Flags = PIC_CTRL_FLAG (H264, NONE);
+  ctrl.pic_parameter_set_id = 0;
+  if (ctrl.List0ReferenceFramesCount > 1) {
+    if (priv->use_ref_idx_override) {
+      ctrl.Flags = PIC_CTRL_FLAG (H264,
+          REQUEST_NUM_REF_IDX_ACTIVE_OVERRIDE_FLAG_SLICE);
+    } else {
+      ctrl.pic_parameter_set_id = ctrl.List0ReferenceFramesCount - 1;
+    }
+  }
+
   priv->pic_control_h264.adaptive_ref_pic_marking_mode_flag = 0;
   priv->pic_control_h264.RefPicMarkingOperationsCommandsCount = 0;
   priv->pic_control_h264.pRefPicMarkingOperationsCommands = nullptr;
@@ -2142,21 +2197,32 @@ gst_d3d12_h264_enc_start_frame (GstD3D12Encoder * encoder,
     frame->output_buffer = output_buf;
   }
 
+  g_array_set_size (priv->sei_messages, 0);
+  if (GST_VIDEO_INFO_IS_INTERLACED (&priv->info)) {
+    GstH264SEIMessage sei = { };
+    sei.payloadType = GST_H264_SEI_PIC_TIMING;
+    auto & timing = sei.payload.pic_timing;
+    timing.pic_struct_present_flag = 1;
+    timing.pic_struct = gst_d3d12_encoder_get_pic_struct (&priv->info,
+        frame->input_buffer);
+    g_array_append_val (priv->sei_messages, sei);
+  }
+
   if (priv->cc_insert != GST_D3D12_ENCODER_SEI_DISABLED) {
-    g_array_set_size (priv->cc_sei, 0);
     gst_buffer_foreach_meta (frame->input_buffer,
         (GstBufferForeachMetaFunc) gst_d3d12_h264_enc_foreach_caption_meta,
-        priv->cc_sei);
-    if (priv->cc_sei->len > 0) {
-      auto mem = gst_h264_create_sei_memory (4, priv->cc_sei);
-      if (mem) {
-        GST_TRACE_OBJECT (self, "Inserting CC SEI");
+        priv->sei_messages);
+  }
 
-        if (!frame->output_buffer)
-          frame->output_buffer = gst_buffer_new ();
+  if (priv->sei_messages->len > 0) {
+    auto mem = gst_h264_create_sei_memory (4, priv->sei_messages);
+    if (mem) {
+      GST_TRACE_OBJECT (self, "Inserting SEI");
 
-        gst_buffer_append_memory (frame->output_buffer, mem);
-      }
+      if (!frame->output_buffer)
+        frame->output_buffer = gst_buffer_new ();
+
+      gst_buffer_append_memory (frame->output_buffer, mem);
     }
   }
 
@@ -2260,6 +2326,8 @@ gst_d3d12_h264_enc_register (GstPlugin * plugin, GstD3D12Device * device,
       (D3D12_FEATURE_VIDEO_ENCODER_PROFILE_LEVEL, &feature_profile_level,
       sizeof (feature_profile_level));
   if (SUCCEEDED (hr) && feature_profile_level.IsSupported) {
+    profiles.push_back ("constrained-high");
+    profiles.push_back ("progressive-high");
     profiles.push_back ("high");
     GST_INFO_OBJECT (device, "High profile is supported, level [%d, %d]",
         level_h264_min, level_h264_max);
@@ -2442,7 +2510,7 @@ gst_d3d12_h264_enc_register (GstPlugin * plugin, GstD3D12Device * device,
       std::to_string (feature_resolution.MinResolutionSupported.Height) + ", " +
       std::to_string (feature_resolution.MaxResolutionSupported.Height) + " ]";
   std::string sink_caps_str = "video/x-raw, format = (string) NV12, " +
-      resolution_str + ", interlace-mode = (string) progressive";
+      resolution_str;
 
   std::string src_caps_str = "video/x-h264, " + resolution_str +
       ", stream-format = (string) byte-stream, alignment = (string) au, ";

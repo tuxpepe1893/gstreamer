@@ -30,6 +30,7 @@
 
 #include <drm_fourcc.h>
 #include <gdk/gdk.h>
+#include <gst/allocators/allocators.h>
 #include <gst/video/gstvideodmabufpool.h>
 #include <gst/wayland/wayland.h>
 
@@ -498,8 +499,7 @@ setup_wl_window (GstGtkWaylandSink * self)
 
     GST_INFO_OBJECT (self, "setting window handle");
 
-    priv->wl_window = gst_wl_window_new_in_surface (priv->display,
-        wl_surface, &priv->render_lock);
+    priv->wl_window = gst_wl_window_new_in_surface (priv->display, wl_surface);
     gst_wl_window_set_rotate_method (priv->wl_window,
         priv->current_rotate_method);
     if (priv->caps)
@@ -996,7 +996,7 @@ gst_gtk_wayland_sink_propose_allocation (GstBaseSink * bsink, GstQuery * query)
 
   gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, NULL);
 
-  if (gst_wl_display_get_viewporter (priv->display))
+  if (gst_wl_display_has_viewporter (priv->display))
     gst_query_add_allocation_meta (query, GST_VIDEO_CROP_META_API_TYPE, NULL);
 
   gst_clear_object (&allocator);
@@ -1023,7 +1023,7 @@ gst_gtk_wayland_sink_show_frame (GstVideoSink * vsink, GstBuffer * buffer)
   }
 
   /* make sure that the application has called set_render_rectangle() */
-  if (G_UNLIKELY (gst_wl_window_get_render_rectangle (priv->wl_window)->w == 0))
+  if (G_UNLIKELY (!gst_wl_window_has_render_rectangle (priv->wl_window)))
     goto no_window_size;
 
   /* drop double rendering */

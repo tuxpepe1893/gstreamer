@@ -16670,7 +16670,8 @@ additional reference before calling.</doc>
         <source-position filename="../subprojects/gstreamer/gst/gstelement.h"/>
         <return-value transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstelement.c">%TRUE if the message was successfully posted. The function returns
-%FALSE if the element did not have a bus.
+%FALSE if the element did not have a bus or the element was not fully
+constructed yet.
 
 MT safe.</doc>
           <type name="gboolean" c:type="gboolean"/>
@@ -18118,7 +18119,8 @@ additional reference before calling.</doc>
         <source-position filename="../subprojects/gstreamer/gst/gstelement.h"/>
         <return-value transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstelement.c">%TRUE if the message was successfully posted. The function returns
-%FALSE if the element did not have a bus.
+%FALSE if the element did not have a bus or the element was not fully
+constructed yet.
 
 MT safe.</doc>
           <type name="gboolean" c:type="gboolean"/>
@@ -19275,7 +19277,8 @@ MT safe.</doc>
           <source-position filename="../subprojects/gstreamer/gst/gstelement.h"/>
           <return-value transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstelement.c">%TRUE if the message was successfully posted. The function returns
-%FALSE if the element did not have a bus.
+%FALSE if the element did not have a bus or the element was not fully
+constructed yet.
 
 MT safe.</doc>
             <type name="gboolean" c:type="gboolean"/>
@@ -32468,15 +32471,6 @@ functions instead.</doc>
     </function-macro>
     <function-macro name="PAD_TEMPLATE_GTYPE" c:identifier="GST_PAD_TEMPLATE_GTYPE" version="1.14" introspectable="0">
       <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstpadtemplate.h">Get the #GType of the padtemplate</doc>
-      <source-position filename="../subprojects/gstreamer/gst/gstpadtemplate.h"/>
-      <parameters>
-        <parameter name="templ">
-          <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstpadtemplate.h">the template to query</doc>
-        </parameter>
-      </parameters>
-    </function-macro>
-    <function-macro name="PAD_TEMPLATE_IS_FIXED" c:identifier="GST_PAD_TEMPLATE_IS_FIXED" introspectable="0">
-      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstpadtemplate.h">Check if the properties of the padtemplate are fixed</doc>
       <source-position filename="../subprojects/gstreamer/gst/gstpadtemplate.h"/>
       <parameters>
         <parameter name="templ">

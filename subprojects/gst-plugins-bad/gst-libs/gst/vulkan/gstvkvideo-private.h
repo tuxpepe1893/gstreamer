@@ -31,6 +31,8 @@ G_BEGIN_DECLS
 #define VK_CODEC_VER_REV(ver) (ver & ((1 << 12) - 1))
 #define VK_CODEC_VERSION(ver) VK_CODEC_VER_MAJ (ver), VK_CODEC_VER_MIN (ver), VK_CODEC_VER_REV (ver)
 
+#define GST_VULKAN_CODEC_BUFFER_MIN_SIZE (1024 * 1024)
+
 typedef struct _GstVulkanVideoFunctions GstVulkanVideoFunctions;
 typedef struct _GstVulkanVideoSession GstVulkanVideoSession;
 
@@ -101,11 +103,6 @@ gboolean                gst_vulkan_video_session_create         (GstVulkanVideoS
                                                                  GError ** error);
 
 void                    gst_vulkan_video_session_destroy        (GstVulkanVideoSession * session);
-
-GstBuffer *             gst_vulkan_video_codec_buffer_new       (GstVulkanDevice * device,
-                                                                 const GstVulkanVideoProfile *profile,
-                                                                 VkBufferUsageFlags usage,
-                                                                 gsize size);
 
 GstVulkanImageView *    gst_vulkan_video_image_create_view     (GstBuffer * buf,
                                                                 gboolean layered_dpb,

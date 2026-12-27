@@ -136,6 +136,7 @@ struct _GstVulkanH265Encoder
   /* sequence configuration */
   GstVulkanVideoProfile profile;
   StdVideoH265LevelIdc level_idc;
+  guint level_max_bitrate;
   VkVideoEncodeH265StdFlagBitsKHR std_syntax_flags;
   guint offset_alignment;
   GstH265VPS vps;
@@ -165,6 +166,9 @@ struct _GstVulkanH265Encoder
   } prop;
 
   gboolean update_props;
+
+  gboolean rc_dirty;
+  gboolean qp_bounds_dirty;
 
   struct
   {
@@ -439,8 +443,13 @@ static inline void
 _configure_rate_control (GstVulkanH265Encoder * self,
     GstVulkanVideoCapabilities * vk_caps)
 {
-  self->rc.bitrate =
-      CLAMP (self->rc.bitrate, 1, vk_caps->encoder.caps.maxBitrate / 1024);
+  guint max_bitrate = vk_caps->encoder.caps.maxBitrate / 1024;
+
+  if (self->level_max_bitrate > 0)
+    max_bitrate = MIN (max_bitrate, self->level_max_bitrate);
+
+  self->rc.bitrate = CLAMP (self->rc.bitrate, 1, max_bitrate);
+
   update_property_uint (self, &self->prop.bitrate, self->rc.bitrate,
       PROP_BITRATE);
 
@@ -453,9 +462,7 @@ _configure_rate_control (GstVulkanH265Encoder * self,
       /* by default max bitrate is 66% from vah264enc (target_percentage) */
       self->rc.max_bitrate = (guint)
           gst_util_uint64_scale_int (self->rc.bitrate, 100, 66);
-      self->rc.max_bitrate =
-          CLAMP (self->rc.max_bitrate, 1,
-          vk_caps->encoder.caps.maxBitrate / 1024);
+      self->rc.max_bitrate = CLAMP (self->rc.max_bitrate, 1, max_bitrate);
       break;
     default:
       break;
@@ -487,6 +494,34 @@ _configure_rate_control (GstVulkanH265Encoder * self,
         GST_TAG_MERGE_REPLACE);
     gst_tag_list_unref (tags);
   }
+}
+
+static gboolean
+_update_live_rate_control (GstVulkanH265Encoder * self)
+{
+  GstVulkanVideoCapabilities vk_caps;
+  guint bitrate;
+
+  if (!gst_vulkan_encoder_is_started (self->encoder))
+    return FALSE;
+
+  GST_OBJECT_LOCK (self);
+  bitrate = self->prop.bitrate;
+  if (bitrate != 0)
+    self->rc.bitrate = bitrate;
+  GST_OBJECT_UNLOCK (self);
+
+  /* The auto-calculated bitrate needs a level and session parameters
+   * recalculation, which is done by the reconfiguration path. */
+  if (bitrate == 0)
+    return FALSE;
+
+  if (!gst_vulkan_encoder_caps (self->encoder, &vk_caps))
+    return FALSE;
+
+  _configure_rate_control (self, &vk_caps);
+
+  return TRUE;
 }
 
 static guint32
@@ -1488,6 +1523,13 @@ _pick_level_desc (GstVulkanH265Encoder * self, GstH265ProfileTierLevel * ptl,
   return desc;
 }
 
+static inline guint
+_h265_tier_max_bitrate (const GstH265ProfileTierLevel * ptl,
+    const GstH265LevelDescriptor * desc)
+{
+  return ptl->tier_flag == 1 ? desc->max_br_tier_high : desc->max_br_tier_main;
+}
+
 static GstFlowReturn
 gst_vulkan_h265_encoder_new_sequence (GstH265Encoder * encoder,
     GstVideoCodecState * in_state, GstH265ProfileTierLevel * ptl)
@@ -1572,8 +1614,7 @@ gst_vulkan_h265_encoder_new_sequence (GstH265Encoder * encoder,
 
     _set_tier_flag (ptl, 0, desc);
 
-    self->rc.bitrate = (ptl->tier_flag == 1)
-        ? desc->max_br_tier_high / 1024 : desc->max_br_tier_main / 1024;
+    self->rc.bitrate = _h265_tier_max_bitrate (ptl, desc);
   }
 
   if (ptl->level_idc == 0) {
@@ -1615,6 +1656,36 @@ gst_vulkan_h265_encoder_new_sequence (GstH265Encoder * encoder,
     ptl->level_idc = H265LevelMap[G_N_ELEMENTS (H265LevelMap) - 1].gst;
     vk_max_level = H265LevelMap[G_N_ELEMENTS (H265LevelMap) - 1].vk;
   }
+
+  /* The final level claim (possibly downgraded by the map fallback above)
+   * must fit the whole stream — picture, sample rate, bitrate and DPB —
+   * otherwise writing a SPS/VPS at that level would produce a
+   * non-conformant bitstream.  Re-derive the minimum fitting level and
+   * require the claim not to go below it. */
+  {
+    const GstH265LevelDescriptor *best;
+
+    best = _pick_level_desc (self, ptl, (guint64) self->rc.bitrate * 1024,
+        &in_state->info, dpb_size);
+    if (!best)
+      return GST_FLOW_ERROR;
+    if ((guint) ptl->level_idc < (guint) best->level_idc) {
+      GST_ERROR_OBJECT (self,
+          "Level %u is below the level %s required by the stream",
+          ptl->level_idc, best->name);
+      return GST_FLOW_ERROR;
+    }
+  }
+
+  /* Clamp both live and auto-calculated bitrates to the signaled level's
+   * maximum, keeping the signaled level valid. */
+  {
+    const GstH265LevelDescriptor *desc =
+        gst_h265_get_level_descriptor_by_idc (ptl->level_idc);
+
+    self->level_max_bitrate = desc ? _h265_tier_max_bitrate (ptl, desc) : 0;
+  }
+
   skip_start &= self->level_idc == vk_max_level;
 
   /* update quality and rate control since they might changed */
@@ -2613,14 +2684,28 @@ _setup_slice (GstVulkanH265Encoder * self,
 static void
 update_properties_unlocked (GstVulkanH265Encoder * self)
 {
-  if (!self->update_props)
+  gboolean update_props = self->update_props;
+  gboolean rc_dirty = self->rc_dirty;
+  gboolean qp_bounds_dirty = self->qp_bounds_dirty;
+
+  if (!update_props && !rc_dirty)
     return;
 
-  GST_OBJECT_UNLOCK (self);
-  _reset_rc_props (self, NULL);
-  GST_OBJECT_LOCK (self);
-
   self->update_props = FALSE;
+  self->rc_dirty = FALSE;
+  self->qp_bounds_dirty = FALSE;
+
+  GST_OBJECT_UNLOCK (self);
+  /* The rate control mode and the per-frame QP values must be refreshed
+   * before _configure_rate_control(), which depends on the resulting mode. */
+  if (update_props)
+    _reset_rc_props (self, NULL);
+  if ((rc_dirty && _update_live_rate_control (self)) ||
+      (qp_bounds_dirty
+          && self->rc.ratecontrol >
+          VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR))
+    gst_vulkan_encoder_request_rate_control_update (self->encoder);
+  GST_OBJECT_LOCK (self);
 }
 
 static StdVideoH265PictureType
@@ -3060,8 +3145,17 @@ gst_vulkan_h265_encoder_set_property (GObject * object, guint property_id,
   GST_OBJECT_LOCK (self);
   switch (property_id) {
     case PROP_BITRATE:
-      self->prop.bitrate = g_value_get_uint (value);
-      reconfigure = TRUE;
+    {
+      guint bitrate = g_value_get_uint (value);
+
+      if (self->prop.bitrate == bitrate)
+        break;
+
+      self->prop.bitrate = bitrate;
+      self->rc_dirty = TRUE;
+      if (bitrate == 0)
+        reconfigure = TRUE;
+    }
       break;
     case PROP_AUD:
       self->prop.aud = g_value_get_boolean (value);
@@ -3071,6 +3165,10 @@ gst_vulkan_h265_encoder_set_property (GObject * object, guint property_id,
       reconfigure = TRUE;
       break;
     case PROP_RATECONTROL:
+      /* The H.265 PPS carries rate-control dependent fields
+       * (init_qp_minus26 and cu_qp_delta_enabled_flag), which are set in
+       * _fill_pps() only when the video session parameters are created.
+       * Keep the reconfiguration path to refresh them. */
       self->prop.ratecontrol = g_value_get_enum (value);
       reconfigure = TRUE;
       break;
@@ -3089,10 +3187,12 @@ gst_vulkan_h265_encoder_set_property (GObject * object, guint property_id,
     case PROP_MAX_QP:
       self->prop.max_qp = g_value_get_uint (value);
       self->update_props = TRUE;
+      self->qp_bounds_dirty = TRUE;
       break;
     case PROP_MIN_QP:
       self->prop.min_qp = g_value_get_uint (value);
       self->update_props = TRUE;
+      self->qp_bounds_dirty = TRUE;
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);

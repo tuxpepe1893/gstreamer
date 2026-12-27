@@ -46,6 +46,26 @@ static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE ("src",
 /* slice types in encoding order */
 static GstH264SliceType slice_types[64];
 static guint num_encoded;
+static guint max_num_refs_list0 = 2;
+static guint max_num_refs_list1 = 1;
+
+static GstH264SPS last_sps;
+static guint num_parameters;
+static gboolean downgrade_b_frames;
+
+struct RefRecord
+{
+  guint num_list0;
+  guint num_list1;
+  gboolean flag_l0;
+  gboolean flag_l1;
+  guint8 n_mod_l0;
+  guint8 n_mod_l1;
+  guint8 active_l0_minus1;
+  guint8 active_l1_minus1;
+};
+static struct RefRecord ref_records[64];
+static guint num_ref_records;
 
 static GstFlowReturn
 gst_test_h264_encoder_new_sequence (GstH264Encoder * encoder,
@@ -54,7 +74,11 @@ gst_test_h264_encoder_new_sequence (GstH264Encoder * encoder,
 {
   GstVideoCodecState *out_state;
 
-  gst_h264_encoder_set_max_num_references (encoder, 2, 1);
+  gst_h264_encoder_set_max_num_references (encoder, max_num_refs_list0,
+      max_num_refs_list1);
+
+  if (downgrade_b_frames)
+    g_object_set (encoder, "b-frames", 0, "b-pyramid", FALSE, NULL);
 
   out_state = gst_video_encoder_set_output_state (GST_VIDEO_ENCODER (encoder),
       gst_caps_from_string ("video/x-h264, profile = (string) high"), in_state);
@@ -67,7 +91,54 @@ static GstFlowReturn
 gst_test_h264_encoder_new_parameters (GstH264Encoder * encoder,
     GstH264SPS * sps, GstH264PPS * pps)
 {
+  last_sps = *sps;
+  num_parameters++;
+
   return GST_FLOW_OK;
+}
+
+static void
+check_list_modification (GstH264SliceHdr * slice_hdr, GArray * list,
+    gboolean is_asc)
+{
+  GstH264RefPicListModification *mods;
+  guint list_num = list ? list->len : 0;
+  guint8 flag, n_mod;
+  gint pred;
+  guint i;
+
+  if (is_asc) {
+    flag = slice_hdr->ref_pic_list_modification_flag_l1;
+    n_mod = slice_hdr->n_ref_pic_list_modification_l1;
+    mods = slice_hdr->ref_pic_list_modification_l1;
+  } else {
+    flag = slice_hdr->ref_pic_list_modification_flag_l0;
+    n_mod = slice_hdr->n_ref_pic_list_modification_l0;
+    mods = slice_hdr->ref_pic_list_modification_l0;
+  }
+
+  fail_unless (n_mod <= list_num + 1);
+  if (!flag) {
+    fail_unless_equals_int (n_mod, 0);
+    return;
+  }
+  fail_unless (n_mod >= 2);
+
+  pred = slice_hdr->frame_num;
+  for (i = 0; i < n_mod - 1; i++) {
+    GstH264EncoderFrame *frame = g_array_index (list, GstH264EncoderFrame *, i);
+    gint pic_num;
+
+    if (mods[i].modification_of_pic_nums_idc == 0) {
+      pic_num = pred - mods[i].value.abs_diff_pic_num_minus1 - 1;
+    } else {
+      fail_unless_equals_int (mods[i].modification_of_pic_nums_idc, 1);
+      pic_num = pred + mods[i].value.abs_diff_pic_num_minus1 + 1;
+    }
+    fail_unless_equals_int (pic_num, (gint) frame->gop_frame_num);
+    pred = pic_num;
+  }
+  fail_unless_equals_int (mods[n_mod - 1].modification_of_pic_nums_idc, 3);
 }
 
 static GstFlowReturn
@@ -77,6 +148,21 @@ gst_test_h264_encoder_encode_frame (GstH264Encoder * encoder,
 {
   fail_unless (num_encoded < G_N_ELEMENTS (slice_types));
   slice_types[num_encoded++] = slice_hdr->type;
+
+  check_list_modification (slice_hdr, list0, FALSE);
+  check_list_modification (slice_hdr, list1, TRUE);
+  if (num_ref_records < G_N_ELEMENTS (ref_records)) {
+    struct RefRecord *rec = &ref_records[num_ref_records++];
+
+    rec->num_list0 = list0 ? list0->len : 0;
+    rec->num_list1 = list1 ? list1->len : 0;
+    rec->flag_l0 = slice_hdr->ref_pic_list_modification_flag_l0;
+    rec->flag_l1 = slice_hdr->ref_pic_list_modification_flag_l1;
+    rec->n_mod_l0 = slice_hdr->n_ref_pic_list_modification_l0;
+    rec->n_mod_l1 = slice_hdr->n_ref_pic_list_modification_l1;
+    rec->active_l0_minus1 = slice_hdr->num_ref_idx_l0_active_minus1;
+    rec->active_l1_minus1 = slice_hdr->num_ref_idx_l1_active_minus1;
+  }
 
   frame->output_buffer = gst_buffer_new ();
 
@@ -103,6 +189,30 @@ gst_test_h264_encoder_class_init (GstTestH264EncoderClass * klass)
 static void
 gst_test_h264_encoder_init (GstTestH264Encoder * self)
 {
+}
+
+static GstHarness *
+new_test_harness (void)
+{
+  GstElementFactory *factory = gst_element_factory_find ("testh264enc");
+
+  if (factory) {
+    gst_object_unref (factory);
+  } else {
+    fail_unless (gst_element_register (NULL, "testh264enc", GST_RANK_NONE,
+            GST_TYPE_TEST_H264_ENCODER));
+  }
+
+  return gst_harness_new ("testh264enc");
+}
+
+static void
+push_test_frame (GstHarness * h, guint frame_number)
+{
+  GstBuffer *buf = gst_harness_create_buffer (h, 320 * 240 * 3 / 2);
+
+  GST_BUFFER_PTS (buf) = frame_number * GST_SECOND / 30;
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
 }
 
 /* At EOS, the B frames of an incomplete mini-GOP are still waiting for their
@@ -152,6 +262,119 @@ GST_START_TEST (test_drain_incomplete_mini_gop)
 
 GST_END_TEST;
 
+GST_START_TEST (test_ref_list_modification_list1)
+{
+  GstHarness *h;
+  guint i;
+  gboolean found_list1_modification = FALSE;
+
+  num_encoded = 0;
+  num_ref_records = 0;
+  max_num_refs_list0 = 4;
+  max_num_refs_list1 = 2;
+
+  h = new_test_harness ();
+  g_object_set (h->element, "idr-period", 16, "b-frames", 3,
+      "num-ref-frames", 6, "b-pyramid", TRUE, NULL);
+  gst_harness_set_src_caps_str (h, "video/x-raw, format = (string) NV12, "
+      "width = (int) 320, height = (int) 240, framerate = (fraction) 30/1");
+
+  for (i = 0; i < 16; i++) {
+    GstBuffer *buf = gst_harness_create_buffer (h, 320 * 240 * 3 / 2);
+
+    GST_BUFFER_PTS (buf) = i * GST_SECOND / 30;
+    fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+  }
+  fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+
+  fail_unless (num_ref_records > 0);
+  for (i = 0; i < num_ref_records; i++) {
+    struct RefRecord *rec = &ref_records[i];
+    guint8 expected_l0 = rec->num_list0 > 0 ? rec->num_list0 - 1 : 0;
+    guint8 expected_l1 = rec->num_list1 > 0 ? rec->num_list1 - 1 : 0;
+
+    fail_unless_equals_int (rec->active_l0_minus1, expected_l0);
+    fail_unless_equals_int (rec->active_l1_minus1, expected_l1);
+    fail_unless (!rec->flag_l0 || rec->n_mod_l0 >= 2);
+    fail_unless (rec->n_mod_l0 <= rec->num_list0 + 1);
+    fail_unless (!rec->flag_l1 || rec->n_mod_l1 >= 2);
+    fail_unless (rec->n_mod_l1 <= rec->num_list1 + 1);
+
+    if (rec->flag_l1) {
+      found_list1_modification = TRUE;
+      /* The single active list1 entry still needs reordering relative to the
+       * decoder's default list, so there is one modification plus the end
+       * operation. */
+      fail_unless_equals_int (rec->num_list1, 1);
+      fail_unless_equals_int (rec->n_mod_l1, 2);
+    }
+  }
+  fail_unless (found_list1_modification,
+      "Expected a B frame whose list1 needs reordering");
+
+  gst_harness_teardown (h);
+  max_num_refs_list0 = 2;
+  max_num_refs_list1 = 1;
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_idr_period_one_lowers_b_frames)
+{
+  GstHarness *h;
+  guint i;
+
+  downgrade_b_frames = FALSE;
+  num_parameters = 0;
+  num_encoded = 0;
+
+  h = new_test_harness ();
+  g_object_set (h->element, "idr-period", 1, "b-frames", 3, "b-pyramid",
+      TRUE, NULL);
+  gst_harness_set_src_caps_str (h, "video/x-raw, format = (string) NV12, "
+      "width = (int) 320, height = (int) 240, framerate = (fraction) 30/1");
+
+  for (i = 0; i < 4; i++)
+    push_test_frame (h, i);
+
+  fail_unless_equals_int (gst_h264_encoder_get_num_b_frames (GST_H264_ENCODER
+          (h->element)), 0);
+  fail_unless_equals_int (num_encoded, 4);
+  for (i = 0; i < 4; i++)
+    fail_unless_equals_int (slice_types[i], GST_H264_I_SLICE);
+  fail_unless_equals_int (last_sps.vui_parameters.num_reorder_frames, 0);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_b_pyramid_dpb_size)
+{
+  GstHarness *h;
+
+  downgrade_b_frames = FALSE;
+  num_parameters = 0;
+  num_encoded = 0;
+
+  max_num_refs_list0 = 16;
+  h = new_test_harness ();
+  g_object_set (h->element, "idr-period", 32, "b-frames", 3, "b-pyramid",
+      TRUE, "num-ref-frames", 16, NULL);
+  gst_harness_set_src_caps_str (h, "video/x-raw, format = (string) NV12, "
+      "width = (int) 320, height = (int) 240, framerate = (fraction) 30/1");
+
+  push_test_frame (h, 0);
+
+  fail_unless_equals_int (last_sps.num_ref_frames, 3);
+  fail_unless_equals_int (last_sps.vui_parameters.max_dec_frame_buffering, 4);
+
+  gst_harness_teardown (h);
+  max_num_refs_list0 = 2;
+}
+
+GST_END_TEST;
+
 static Suite *
 gsth264encoder_suite (void)
 {
@@ -160,6 +383,9 @@ gsth264encoder_suite (void)
 
   suite_add_tcase (s, tc_chain);
   tcase_add_test (tc_chain, test_drain_incomplete_mini_gop);
+  tcase_add_test (tc_chain, test_ref_list_modification_list1);
+  tcase_add_test (tc_chain, test_idr_period_one_lowers_b_frames);
+  tcase_add_test (tc_chain, test_b_pyramid_dpb_size);
 
   return s;
 }

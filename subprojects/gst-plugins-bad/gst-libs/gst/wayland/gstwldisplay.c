@@ -23,8 +23,11 @@
 #endif
 
 #include "gstwldisplay.h"
+#include "gstwldisplay-private.h"
+#include "gstwllinuxdmabuf-private.h"
 #include "gstwloutput-private.h"
 #include "gstwlseat.h"
+#include "gstwlshmallocator-private.h"
 
 #include "color-management-v1-client-protocol.h"
 #include "color-representation-v1-client-protocol.h"
@@ -461,6 +464,18 @@ static const struct wl_output_listener output_listener = {
   output_description,
 };
 
+/**
+ * gst_wl_display_check_format_for_shm:
+ * @self: a #GstWlDisplay
+ * @video_info: a #GstVideoInfo describing the video format
+ *
+ * Check whether the format described by @video_info is supported as a
+ * wl_shm format by the compositor.
+ *
+ * Returns: %TRUE if the format is supported by the compositor, %FALSE otherwise
+ *
+ * Since: 1.30
+ */
 gboolean
 gst_wl_display_check_format_for_shm (GstWlDisplay * self,
     const GstVideoInfo * video_info)
@@ -484,6 +499,18 @@ gst_wl_display_check_format_for_shm (GstWlDisplay * self,
   return FALSE;
 }
 
+/**
+ * gst_wl_display_check_format_for_dmabuf:
+ * @self: a #GstWlDisplay
+ * @drm_info: a #GstVideoInfoDmaDrm describing the video format
+ *
+ * Check whether the format described by @drm_info is supported as a
+ * linux-dmabuf format by the compositor.
+ *
+ * Returns: %TRUE if the format is supported by the compositor, %FALSE otherwise
+ *
+ * Since: 1.30
+ */
 gboolean
 gst_wl_display_check_format_for_dmabuf (GstWlDisplay * self,
     const GstVideoInfoDmaDrm * drm_info)
@@ -671,6 +698,18 @@ error:
   return NULL;
 }
 
+/**
+ * gst_wl_display_new:
+ * @name: (nullable): The name of the Wayland display to connect to, or
+ *     %NULL for the default display
+ * @error: A #GError or %NULL
+ *
+ * Connect to a new Wayland display and wrap it into a new #GstWlDisplay.
+ *
+ * Returns: (transfer full) (nullable): A new #GstWlDisplay or %NULL on error
+ *
+ * Since: 1.30
+ */
 GstWlDisplay *
 gst_wl_display_new (const gchar * name, GError ** error)
 {
@@ -688,6 +727,23 @@ gst_wl_display_new (const gchar * name, GError ** error)
   }
 }
 
+/**
+ * gst_wl_display_new_existing:
+ * @display: (not nullable): a wl_display to wrap, must outlive the
+ *     returned #GstWlDisplay unless @take_ownership is %TRUE
+ * @take_ownership: %TRUE to take ownership of @display and destroy it
+ *     when the #GstWlDisplay is finalized
+ * @error: A #GError or %NULL
+ *
+ * Wrap an existing wl_display into a new #GstWlDisplay. Two roundtrips
+ * are performed to discover the global objects; the compositor and
+ * wl_shm globals are required. The event thread dispatching the display
+ * events is started.
+ *
+ * Returns: (transfer full) (nullable): A new #GstWlDisplay or %NULL on error
+ *
+ * Since: 1.30
+ */
 GstWlDisplay *
 gst_wl_display_new_existing (struct wl_display *display,
     gboolean take_ownership, GError ** error)
@@ -700,6 +756,7 @@ gst_wl_display_new_existing (struct wl_display *display,
   g_return_val_if_fail (display != NULL, NULL);
 
   self = g_object_new (GST_TYPE_WL_DISPLAY, NULL);
+  gst_object_ref_sink (self);
   priv = gst_wl_display_get_instance_private (self);
   priv->display = display;
   priv->display_wrapper = wl_proxy_create_wrapper (display);
@@ -801,44 +858,21 @@ gst_wl_display_set_navigation (GstWlDisplay * self, GstNavigation * navigation)
     gst_wl_seat_set_interface (priv->seat, navigation);
 }
 
-/* gst_wl_display_sync
- *
- * A syncronized version of `wl_display_sink` that ensures that the
- * callback will not be dispatched before the listener has been attached.
- */
-struct wl_callback *
-gst_wl_display_sync (GstWlDisplay * self,
-    const struct wl_callback_listener *listener, gpointer data)
-{
-  GstWlDisplayPrivate *priv = gst_wl_display_get_instance_private (self);
-  struct wl_callback *callback;
-
-  g_rec_mutex_lock (&priv->sync_mutex);
-
-  callback = wl_display_sync (priv->display_wrapper);
-  if (callback && listener)
-    wl_callback_add_listener (callback, listener, data);
-
-  g_rec_mutex_unlock (&priv->sync_mutex);
-
-  return callback;
-}
-
-/**
+/*
  * gst_wl_display_sync_store:
  * @self: the #GstWlDisplay
  * @callback: (out): location to store the resulting #wl_callback pointer
  * @listener: a listener to attach to the new callback
  * @data: user data to pass to @listener
  *
- * Like gst_wl_display_sync(), but the resulting callback pointer is
+ * Like wl_display_sync(), but the resulting callback pointer is
  * written into @callback while the internal sync mutex is still held.
  *
- * gst_wl_display_sync() returns the callback to the caller and lets the
- * caller publish it; if the Wayland event thread dispatches and destroys
- * the callback before the caller stores the pointer, the caller will end
- * up writing a stale pointer to its own field, which then leads to a
- * double-free during teardown.
+ * A sync function that returns the callback to the caller and lets the
+ * caller publish it is racy: if the Wayland event thread dispatches and
+ * destroys the callback before the caller stores the pointer, the caller
+ * will end up writing a stale pointer to its own field, which then leads
+ * to a double-free during teardown.
  *
  * This function avoids that race by combining "create + listener-attach
  * + store" into a single critical section, so by the time the mutex is
@@ -868,11 +902,17 @@ gst_wl_display_sync_store (GstWlDisplay * self,
   g_rec_mutex_unlock (&priv->sync_mutex);
 }
 
-/* gst_wl_display_object_destroy
+/*
+ * gst_wl_display_object_destroy:
+ * @self: a #GstWlDisplay
+ * @object: location of the object pointer to destroy
+ * @destroy_func: a #GDestroyNotify for the object
  *
- * A syncronized version of `xxx_destroy` that ensures that the
- * once this function returns, the destroy_func will either have already completed,
- * or will never be called.
+ * A synchronized version of a destroy function that ensures that, once
+ * this function returns, @destroy_func has either already completed or
+ * will never be called.
+ *
+ * Since: 1.30
  */
 void
 gst_wl_display_object_destroy (GstWlDisplay * self,
@@ -890,11 +930,16 @@ gst_wl_display_object_destroy (GstWlDisplay * self,
   g_rec_mutex_unlock (&priv->sync_mutex);
 }
 
-/* gst_wl_display_callback_destroy
+/*
+ * gst_wl_display_callback_destroy:
+ * @self: a #GstWlDisplay
+ * @callback: location of the #wl_callback pointer to destroy
  *
- * A syncronized version of `wl_callback_destroy` that ensures that the
- * once this function returns, the callback will either have already completed,
- * or will never be called.
+ * A synchronized version of wl_callback_destroy() that ensures that,
+ * once this function returns, the callback will either have already
+ * been destroyed or will never be dispatched.
+ *
+ * Since: 1.30
  */
 void
 gst_wl_display_callback_destroy (GstWlDisplay * self,
@@ -904,6 +949,14 @@ gst_wl_display_callback_destroy (GstWlDisplay * self,
       (GDestroyNotify) wl_callback_destroy);
 }
 
+/*
+ * gst_wl_display_get_display:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none): The #wl_display
+ *
+ * Since: 1.30
+ */
 struct wl_display *
 gst_wl_display_get_display (GstWlDisplay * self)
 {
@@ -912,6 +965,14 @@ gst_wl_display_get_display (GstWlDisplay * self)
   return priv->display;
 }
 
+/*
+ * gst_wl_display_get_event_queue:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none): The #wl_event_queue used by the display
+ *
+ * Since: 1.30
+ */
 struct wl_event_queue *
 gst_wl_display_get_event_queue (GstWlDisplay * self)
 {
@@ -920,6 +981,14 @@ gst_wl_display_get_event_queue (GstWlDisplay * self)
   return priv->queue;
 }
 
+/*
+ * gst_wl_display_get_compositor:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none): The wl_compositor global
+ *
+ * Since: 1.30
+ */
 struct wl_compositor *
 gst_wl_display_get_compositor (GstWlDisplay * self)
 {
@@ -928,6 +997,15 @@ gst_wl_display_get_compositor (GstWlDisplay * self)
   return priv->compositor;
 }
 
+/*
+ * gst_wl_display_get_subcompositor:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none) (nullable): The wl_subcompositor global, or
+ *     %NULL if the compositor does not support it
+ *
+ * Since: 1.30
+ */
 struct wl_subcompositor *
 gst_wl_display_get_subcompositor (GstWlDisplay * self)
 {
@@ -936,6 +1014,15 @@ gst_wl_display_get_subcompositor (GstWlDisplay * self)
   return priv->subcompositor;
 }
 
+/*
+ * gst_wl_display_get_xdg_wm_base:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none) (nullable): The xdg_wm_base global, or %NULL
+ *     if the compositor does not support xdg-shell
+ *
+ * Since: 1.30
+ */
 struct xdg_wm_base *
 gst_wl_display_get_xdg_wm_base (GstWlDisplay * self)
 {
@@ -944,6 +1031,15 @@ gst_wl_display_get_xdg_wm_base (GstWlDisplay * self)
   return priv->xdg_wm_base;
 }
 
+/*
+ * gst_wl_display_get_fullscreen_shell_v1:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none) (nullable): The zwp_fullscreen_shell_v1
+ *     global, or %NULL if the compositor does not support it
+ *
+ * Since: 1.30
+ */
 struct zwp_fullscreen_shell_v1 *
 gst_wl_display_get_fullscreen_shell_v1 (GstWlDisplay * self)
 {
@@ -952,6 +1048,13 @@ gst_wl_display_get_fullscreen_shell_v1 (GstWlDisplay * self)
   return priv->fullscreen_shell;
 }
 
+/*
+ * gst_wl_display_get_viewporter:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none) (nullable): The wp_viewporter global, or %NULL
+ *     if the compositor does not support it
+ */
 struct wp_viewporter *
 gst_wl_display_get_viewporter (GstWlDisplay * self)
 {
@@ -960,6 +1063,30 @@ gst_wl_display_get_viewporter (GstWlDisplay * self)
   return priv->viewporter;
 }
 
+/**
+ * gst_wl_display_has_viewporter:
+ * @self: a #GstWlDisplay
+ *
+ * Checks if the compositor supports the wp_viewporter protocol.
+ *
+ * Returns: %TRUE if the wp_viewporter protocol is supported
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_wl_display_has_viewporter (GstWlDisplay * self)
+{
+  return gst_wl_display_get_viewporter (self) != NULL;
+}
+
+/*
+ * gst_wl_display_get_shm:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none): The wl_shm global
+ *
+ * Since: 1.30
+ */
 struct wl_shm *
 gst_wl_display_get_shm (GstWlDisplay * self)
 {
@@ -968,36 +1095,21 @@ gst_wl_display_get_shm (GstWlDisplay * self)
   return priv->shm;
 }
 
-GArray *
-gst_wl_display_get_shm_formats (GstWlDisplay * self)
-{
-  GstWlDisplayPrivate *priv = gst_wl_display_get_instance_private (self);
-
-  return priv->shm_formats;
-}
-
+/*
+ * gst_wl_display_get_dmabuf_v1:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none) (nullable): The zwp_linux_dmabuf_v1 global,
+ *     or %NULL if the compositor does not support it
+ *
+ * Since: 1.30
+ */
 struct zwp_linux_dmabuf_v1 *
 gst_wl_display_get_dmabuf_v1 (GstWlDisplay * self)
 {
   GstWlDisplayPrivate *priv = gst_wl_display_get_instance_private (self);
 
   return priv->dmabuf;
-}
-
-GArray *
-gst_wl_display_get_dmabuf_modifiers (GstWlDisplay * self)
-{
-  GstWlDisplayPrivate *priv = gst_wl_display_get_instance_private (self);
-
-  return priv->dmabuf_modifiers;
-}
-
-GArray *
-gst_wl_display_get_dmabuf_formats (GstWlDisplay * self)
-{
-  GstWlDisplayPrivate *priv = gst_wl_display_get_instance_private (self);
-
-  return priv->dmabuf_formats;
 }
 
 /**
@@ -1029,7 +1141,7 @@ gst_wl_display_fill_shm_format_list (GstWlDisplay * self, GValue * format_list)
 }
 
 /**
- * gst_wl_display_fill_drm_format_list:
+ * gst_wl_display_fill_dmabuf_format_list:
  * @self: A #GstWlDisplay
  * @format_list: A #GValue of type #GST_TYPE_LIST
  *
@@ -1055,6 +1167,16 @@ gst_wl_display_fill_dmabuf_format_list (GstWlDisplay * self,
   }
 }
 
+/*
+ * gst_wl_display_get_single_pixel_buffer_manager_v1:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: (transfer none) (nullable): The
+ *     wp_single_pixel_buffer_manager_v1 global, or %NULL if the
+ *     compositor does not support it
+ *
+ * Since: 1.30
+ */
 struct wp_single_pixel_buffer_manager_v1 *
 gst_wl_display_get_single_pixel_buffer_manager_v1 (GstWlDisplay * self)
 {
@@ -1063,6 +1185,15 @@ gst_wl_display_get_single_pixel_buffer_manager_v1 (GstWlDisplay * self)
   return priv->single_pixel_buffer;
 }
 
+/**
+ * gst_wl_display_has_own_display:
+ * @self: a #GstWlDisplay
+ *
+ * Returns: %TRUE if the #GstWlDisplay owns its wl_display and will
+ *     destroy it on finalization
+ *
+ * Since: 1.30
+ */
 gboolean
 gst_wl_display_has_own_display (GstWlDisplay * self)
 {
@@ -1071,7 +1202,7 @@ gst_wl_display_has_own_display (GstWlDisplay * self)
   return priv->own_display;
 }
 
-/**
+/*
  * gst_wl_display_get_color_manager_v1:
  * @self: A #GstWlDisplay
  *
@@ -1087,7 +1218,7 @@ gst_wl_display_get_color_manager_v1 (GstWlDisplay * self)
   return priv->color;
 }
 
-/**
+/*
  * gst_wl_display_get_color_representation_manager_v1:
  * @self: A #GstWlDisplay
  *
@@ -1103,7 +1234,7 @@ gst_wl_display_get_color_representation_manager_v1 (GstWlDisplay * self)
   return priv->color_representation;
 }
 
-/**
+/*
  * gst_wl_display_is_color_parametric_creator_supported:
  * @self: A #GstWlDisplay
  *
@@ -1119,7 +1250,7 @@ gst_wl_display_is_color_parametric_creator_supported (GstWlDisplay * self)
   return priv->color_parametric_creator_supported;
 }
 
-/**
+/*
  * gst_wl_display_is_color_mastering_display_supported:
  * @self: A #GstWlDisplay
  *
@@ -1136,7 +1267,7 @@ gst_wl_display_is_color_mastering_display_supported (GstWlDisplay * self)
   return priv->color_mastering_display_supported;
 }
 
-/**
+/*
  * gst_wl_display_is_color_transfer_function_supported:
  * @self: A #GstWlDisplay
  *
@@ -1166,7 +1297,7 @@ gst_wl_display_is_color_transfer_function_supported (GstWlDisplay * self,
   return FALSE;
 }
 
-/**
+/*
  * gst_wl_display_are_color_primaries_supported:
  * @self: A #GstWlDisplay
  *
@@ -1195,7 +1326,7 @@ gst_wl_display_are_color_primaries_supported (GstWlDisplay * self,
   return FALSE;
 }
 
-/**
+/*
  * gst_wl_display_is_color_alpha_mode_supported:
  * @self: A #GstWlDisplay
  *
@@ -1220,7 +1351,7 @@ gst_wl_display_is_color_alpha_mode_supported (GstWlDisplay * self,
   return FALSE;
 }
 
-/**
+/*
  * gst_wl_display_are_color_coefficients_supported:
  * @self: A #GstWlDisplay
  *
@@ -1251,7 +1382,7 @@ gst_wl_display_are_color_coefficients_supported (GstWlDisplay * self,
   return FALSE;
 }
 
-/**
+/*
 * gst_wl_display_get_output_by_name:
 * @self: A #GstWlDisplay
 * @output_name: Name of the output

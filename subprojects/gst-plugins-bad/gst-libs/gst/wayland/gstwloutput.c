@@ -22,7 +22,6 @@
 #include <config.h>
 #endif
 
-#include "gstwloutput.h"
 #include "gstwloutput-private.h"
 
 struct _GstWlOutput
@@ -90,7 +89,7 @@ gst_wl_output_class_init (GstWlOutputClass * klass)
   gobject_class->finalize = gst_wl_output_finalize;
 }
 
-/**
+/*
  * gst_wl_output_new: (skip):
  * @output: A wl_output proxy
  *
@@ -131,7 +130,7 @@ gst_wl_output_clone (GstWlOutput * self)
   return clone;
 }
 
-/**
+/*
  * gst_wl_output_set_name: (skip):
  * @self: the #GstWlOutput
  * @name: the name to set
@@ -147,7 +146,7 @@ gst_wl_output_set_name (GstWlOutput * self, const gchar * name)
   self->name = g_strdup (name);
 }
 
-/**
+/*
  * gst_wl_output_set_description: (skip):
  * @self: the #GstWlOutput
  * @description: the name to set
@@ -163,7 +162,7 @@ gst_wl_output_set_description (GstWlOutput * self, const gchar * description)
   self->description = g_strdup (description);
 }
 
-/**
+/*
  * gst_wl_output_set_scale: (skip):
  * @self: the #GstWlOutput
  * @scale: the name to set
@@ -178,7 +177,7 @@ gst_wl_output_set_scale (GstWlOutput * self, gint scale_factor)
   self->scale_factor = scale_factor;
 }
 
-/**
+/*
  * gst_wl_output_set_geometry: (skip):
  * @self: the #GstWlOutput
  * @x: the x coordinate
@@ -213,7 +212,7 @@ gst_wl_output_set_geometry (GstWlOutput * self, gint x, gint y,
   self->geometry.transform = transform;
 }
 
-/**
+/*
 * gst_wl_output_set_mode: (skip):
 * @self: A #GstWlOutput
 * @flags: enum wl_output_mode
@@ -237,7 +236,7 @@ gst_wl_output_set_mode (GstWlOutput * self, guint flags, gint width,
   self->mode.refresh = refresh;
 }
 
-/**
+/*
 * gst_wl_output_get_wl_output:
 * @self: A #GstWlOutput
 *
@@ -254,7 +253,7 @@ gst_wl_output_get_wl_output (GstWlOutput * self)
     return self->output;
 }
 
-/**
+/*
 * gst_wl_output_get_id:
 * @self: A #GstWlOutput
 *
@@ -268,7 +267,7 @@ gst_wl_output_get_id (GstWlOutput * self)
   return self->global_id;
 }
 
-/**
+/*
 * gst_wl_output_get_name:
 * @self: A #GstWlOutput
 *
@@ -282,21 +281,21 @@ gst_wl_output_get_name (GstWlOutput * self)
   return self->name;
 }
 
-/**
+/*
 * gst_wl_output_get_description:
 * @self: A #GstWlOutput
 *
 * Returns: the output description
 *
-* Since: 1.28
+* Since: 1.30
 */
 const gchar *
-gst_wl_output_get_decscription (GstWlOutput * self)
+gst_wl_output_get_description (GstWlOutput * self)
 {
   return self->description;
 }
 
-/**
+/*
 * gst_wl_output_get_make:
 * @self: A #GstWlOutput
 *
@@ -310,7 +309,7 @@ gst_wl_output_get_make (GstWlOutput * self)
   return self->geometry.make;
 }
 
-/**
+/*
 * gst_wl_output_get_model:
 * @self: A #GstWlOutput
 *
@@ -324,7 +323,7 @@ gst_wl_output_get_model (GstWlOutput * self)
   return self->geometry.model;
 }
 
-/**
+/*
 * gst_wl_output_get_scale:
 * @self: A #GstWlOutput
 *
@@ -342,7 +341,7 @@ gst_wl_output_get_scale (GstWlOutput * self)
   return self->scale_factor;
 }
 
-/**
+/*
 * gst_wl_output_get_x:
 * @self: A #GstWlOutput
 *
@@ -356,7 +355,7 @@ gst_wl_output_get_x (GstWlOutput * self)
   return self->geometry.x;
 }
 
-/**
+/*
 * gst_wl_output_get_y:
 * @self: A #GstWlOutput
 *
@@ -370,7 +369,7 @@ gst_wl_output_get_y (GstWlOutput * self)
   return self->geometry.y;
 }
 
-/**
+/*
 * gst_wl_output_get_physical_width:
 * @self: A #GstWlOutput
 *
@@ -384,7 +383,7 @@ gst_wl_output_get_physical_width (GstWlOutput * self)
   return self->geometry.physical_width;
 }
 
-/**
+/*
 * gst_wl_output_get_physical_height:
 * @self: A #GstWlOutput
 *
@@ -398,7 +397,7 @@ gst_wl_output_get_physical_height (GstWlOutput * self)
   return self->geometry.physical_height;
 }
 
-/**
+/*
 * gst_wl_output_get_subpixel:
 * @self: A #GstWlOutput
 *
@@ -412,7 +411,7 @@ gst_wl_output_get_subpixel (GstWlOutput * self)
   return self->geometry.subpixel;
 }
 
-/**
+/*
 * gst_wl_output_get_transform:
 * @self: A #GstWlOutput
 *
@@ -426,7 +425,7 @@ gst_wl_output_get_transform (GstWlOutput * self)
   return self->geometry.transform;
 }
 
-/**
+/*
 * gst_wl_output_get_mode_flags:
 * @self: A #GstWlOutput
 *
@@ -440,7 +439,7 @@ gst_wl_output_get_mode_flags (GstWlOutput * self)
   return self->mode.flags;
 }
 
-/**
+/*
 * gst_wl_output_get_width:
 * @self: A #GstWlOutput
 *
@@ -454,7 +453,7 @@ gst_wl_output_get_width (GstWlOutput * self)
   return self->mode.width;
 }
 
-/**
+/*
 * gst_wl_output_get_height:
 * @self: A #GstWlOutput
 *
@@ -468,7 +467,7 @@ gst_wl_output_get_height (GstWlOutput * self)
   return self->mode.height;
 }
 
-/**
+/*
 * gst_wl_output_get_refresh:
 * @self: A #GstWlOutput
 *

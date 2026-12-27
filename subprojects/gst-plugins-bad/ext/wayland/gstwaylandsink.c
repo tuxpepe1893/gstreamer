@@ -45,6 +45,7 @@
 #include "gstwaylandsink.h"
 
 #include <drm_fourcc.h>
+#include <gst/allocators/allocators.h>
 #include <gst/video/gstvideodmabufpool.h>
 #include <gst/video/videooverlay.h>
 
@@ -837,7 +838,7 @@ gst_wayland_sink_propose_allocation (GstBaseSink * bsink, GstQuery * query)
 
   gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, NULL);
 
-  if (gst_wl_display_get_viewporter (self->display))
+  if (gst_wl_display_has_viewporter (self->display))
     gst_query_add_allocation_meta (query, GST_VIDEO_CROP_META_API_TYPE, NULL);
 
   gst_clear_object (&allocator);
@@ -874,8 +875,7 @@ gst_wayland_sink_show_frame (GstVideoSink * vsink, GstBuffer * buffer)
     if (!self->window) {
       /* if we were not provided a window, create one ourselves */
       self->window = gst_wl_window_new_toplevel_full (self->display,
-          &self->render_info, self->fullscreen, self->fullscreen_output,
-          &self->render_lock);
+          &self->render_info, self->fullscreen, self->fullscreen_output);
       g_signal_connect_object (self->window, "closed",
           G_CALLBACK (on_window_closed), self, 0);
       gst_wl_window_set_rotate_method (self->window,
@@ -889,7 +889,7 @@ gst_wayland_sink_show_frame (GstVideoSink * vsink, GstBuffer * buffer)
   }
 
   /* make sure that the application has called set_render_rectangle() */
-  if (G_UNLIKELY (gst_wl_window_get_render_rectangle (self->window)->w == 0))
+  if (G_UNLIKELY (!gst_wl_window_has_render_rectangle (self->window)))
     goto no_window_size;
 
   if (self->last_buffer) {
@@ -965,8 +965,7 @@ gst_wayland_sink_set_window_handle (GstVideoOverlay * overlay, guintptr handle)
                 "an externally-supplied display handle. Consider providing a "
                 "display handle from your application with GstContext"));
       } else {
-        self->window = gst_wl_window_new_in_surface (self->display, surface,
-            &self->render_lock);
+        self->window = gst_wl_window_new_in_surface (self->display, surface);
         gst_wl_window_set_rotate_method (self->window,
             self->current_rotate_method);
         gst_wl_window_set_force_aspect_ratio (self->window,

@@ -1,8 +1,6 @@
 /* GStreamer Wayland Library
  *
- * Copyright (C) 2016 STMicroelectronics SA
- * Copyright (C) 2016 Fabien Dessenne <fabien.dessenne@st.com>
- * Copyright (C) 2022 Collabora Ltd.
+ * Copyright (C) 2026 Collabora Ltd.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -22,21 +20,20 @@
 
 #pragma once
 
-#include <gst/wayland/wayland.h>
-
-#include <gst/video/video.h>
+#include <gst/wayland/gstwlvideoformat.h>
 
 G_BEGIN_DECLS
 
-#ifndef GST_CAPS_FEATURE_MEMORY_DMABUF
-#define GST_CAPS_FEATURE_MEMORY_DMABUF "memory:DMABuf"
-#endif
+void gst_wl_videoformat_init_once (void);
 
-GST_WL_API
-void gst_wl_linux_dmabuf_init_once (void);
+enum wl_shm_format gst_video_format_to_wl_shm_format (GstVideoFormat format);
 
-GST_WL_API
-struct wl_buffer *gst_wl_linux_dmabuf_construct_wl_buffer (GstBuffer * buf,
-    GstWlDisplay * display, const GstVideoInfoDmaDrm * drm_info);
+guint32 gst_video_format_to_wl_dmabuf_format (GstVideoFormat format);
+
+GstVideoFormat gst_wl_shm_format_to_video_format (enum wl_shm_format wl_format);
+
+GstVideoFormat gst_wl_dmabuf_format_to_video_format (guint wl_format);
+
+const gchar *gst_wl_shm_format_to_string (enum wl_shm_format wl_format);
 
 G_END_DECLS

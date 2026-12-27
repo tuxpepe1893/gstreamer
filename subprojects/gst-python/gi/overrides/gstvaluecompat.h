@@ -1,8 +1,5 @@
-/* GStreamer Wayland Library
- *
- * Copyright (C) 2012 Intel Corporation
- * Copyright (C) 2012 Sreerenj Balachandran <sreerenj.balachandran@intel.com>
- * Copyright (C) 2014 Collabora Ltd.
+/* GStreamer
+ * Copyright (C) <2003> David A. Schleef <ds@schleef.org>
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -20,20 +17,13 @@
  * Boston, MA 02110-1301, USA.
  */
 
-#pragma once
+#ifndef __GI_GST_VALUE_COMPAT_H__
+#define __GI_GST_VALUE_COMPAT_H__
 
-#include <gst/wayland/wayland.h>
+#include <gst/gst.h>
 
-#include <gst/allocators/allocators.h>
-#include <gst/video/video.h>
+G_GNUC_INTERNAL
+gboolean gi_gst_value_list_or_array_are_compatible (const GValue * value1,
+    const GValue * value2);
 
-G_BEGIN_DECLS
-
-GST_WL_API
-void gst_wl_shm_init_once (void);
-
-GST_WL_API
-struct wl_buffer * gst_wl_shm_memory_construct_wl_buffer (GstBuffer * buf,
-    GstWlDisplay * display, const GstVideoInfo * info);
-
-G_END_DECLS
+#endif /* __GI_GST_VALUE_COMPAT_H__ */

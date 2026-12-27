@@ -47,7 +47,6 @@
 #include <string>
 #include <mutex>
 #include <condition_variable>
-#include <unordered_map>
 #include <memory>
 #include <set>
 
@@ -61,11 +60,9 @@ GST_DEBUG_CATEGORY_STATIC (gst_d3d12_h265_enc_debug);
 #define DOC_SINK_CAPS \
     "video/x-raw(" GST_CAPS_FEATURE_MEMORY_D3D12_MEMORY "), " \
     "format = (string) { NV12, P010_10LE }, " \
-    "width = (int) [ 1, 8192 ], height = (int) [ 1, 8192 ], " \
-    "interlace-mode = (string) progressive; " \
+    "width = (int) [ 1, 8192 ], height = (int) [ 1, 8192 ]; " \
     "video/x-raw, format = (string) { NV12, P010_10LE }, " \
-    "width = (int) [ 1, 8192 ], height = (int) [ 1, 8192 ], " \
-    "interlace-mode = (string) progressive"
+    "width = (int) [ 1, 8192 ], height = (int) [ 1, 8192 ]"
 
 #define DOC_SRC_CAPS \
     "video/x-h265, " \
@@ -95,6 +92,7 @@ enum
   PROP_SLICE_MODE,
   PROP_SLICE_PARTITION,
   PROP_CC_INSERT,
+  PROP_BFRAMES,
 };
 
 #define DEFAULT_AUD TRUE
@@ -130,20 +128,18 @@ struct GstD3D12H265EncClassData
 class GstD3D12H265EncGop
 {
 public:
-  void Init (guint gop_length)
+  void Init (guint gop_length, guint bframes)
   {
-    if (gop_length == 1)
-      gop_struct_.PPicturePeriod = 0;
-    else
-      gop_struct_.PPicturePeriod = 1;
+    gop_struct_.PPicturePeriod = gop_length == 1 ? 0 : bframes + 1;
 
     /* 0 means infinite */
     if (gop_length == 0) {
       gop_struct_.GOPLength = 0;
       gop_struct_.log2_max_pic_order_cnt_lsb_minus4 = 12;
     } else {
-      /* count bits */
-      guint val = gop_length;
+      /* Use enough bits for slice_pic_order_cnt_lsb to keep the distance
+       * between reference pictures within half the POC range. */
+      guint val = MAX (gop_length, 2 * bframes + 1);
       guint num_bits = 0;
       while (val) {
         num_bits++;
@@ -161,9 +157,6 @@ public:
     }
 
     MaxPicOrderCnt_ = 1 << (gop_struct_.log2_max_pic_order_cnt_lsb_minus4 + 4);
-    gop_start_ = true;
-    pic_order_cnt_ = 0;
-    encode_order_ = 0;
   }
 
   D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_HEVC
@@ -173,42 +166,27 @@ public:
   }
 
   void
-  FillPicCtrl (D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA_HEVC & pic_ctrl)
+  FillPicCtrl (const GstD3D12EncoderFrame * frame,
+      D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA_HEVC & pic_ctrl)
   {
-    if (gop_start_) {
+    if (frame->type == GST_D3D12_ENCODER_FRAME_IDR) {
       pic_ctrl.FrameType = D3D12_VIDEO_ENCODER_FRAME_TYPE_HEVC_IDR_FRAME;
-      pic_ctrl.PictureOrderCountNumber = 0;
-      pic_ctrl.TemporalLayerIndex = 0;
-      gop_start_ = false;
+      idr_order_ = frame->display_order;
+    } else if (frame->type == GST_D3D12_ENCODER_FRAME_B) {
+      pic_ctrl.FrameType = D3D12_VIDEO_ENCODER_FRAME_TYPE_HEVC_B_FRAME;
     } else {
       pic_ctrl.FrameType = D3D12_VIDEO_ENCODER_FRAME_TYPE_HEVC_P_FRAME;
-      pic_ctrl.PictureOrderCountNumber = pic_order_cnt_;
-      pic_ctrl.TemporalLayerIndex = 0;
     }
 
-    /* And increase frame num */
-    pic_order_cnt_ = (pic_order_cnt_ + 1) % MaxPicOrderCnt_;
-    encode_order_++;
-    if (gop_struct_.GOPLength != 0 && encode_order_ >= gop_struct_.GOPLength) {
-      pic_order_cnt_ = 0;
-      encode_order_ = 0;
-      gop_start_ = true;
-    }
-  }
-
-  void ForceKeyUnit ()
-  {
-    pic_order_cnt_ = 0;
-    encode_order_ = 0;
-    gop_start_ = true;
+    pic_ctrl.TemporalLayerIndex = 0;
+    pic_ctrl.PictureOrderCountNumber =
+        (frame->display_order - idr_order_) % MaxPicOrderCnt_;
   }
 
 private:
   D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_HEVC gop_struct_ = { };
-  guint pic_order_cnt_ = 0;
+  guint64 idr_order_ = 0;
   guint MaxPicOrderCnt_ = 16;
-  guint64 encode_order_ = 0;
-  bool gop_start_ = false;
 };
 
 class GstD3D12H265EncDpb
@@ -417,11 +395,13 @@ struct GstD3D12H265EncPrivate
   std::vector<GstD3D12H265PPS> pps;
   GstD3D12H265EncGop gop;
   std::unique_ptr<GstD3D12H265EncDpb> dpb;
-  guint last_pps_id = 0;
-  guint64 display_order = 0;
+  /* PPS IDs grow with the number of L0 references. Avoid resending
+   * a previous PPS when a B-frame uses fewer references. */
+  guint max_pps_id_sent = 0;
   GArray *cc_sei;
 
   std::mutex prop_lock;
+  GstD3D12EncoderDirtyFlags dirty_flags = GST_D3D12_ENCODER_DIRTY_NONE;
 
   GstD3D12EncoderConfig encoder_config = { };
 
@@ -441,19 +421,19 @@ struct GstD3D12H265EncPrivate
   guint selected_ref_frames = 0;
   D3D12_VIDEO_ENCODER_CODEC_PICTURE_CONTROL_SUPPORT_HEVC pic_ctrl_support = { };
   D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC config_support;
+  bool use_ref_idx_override = false;
 
   /* properties */
   gboolean aud = DEFAULT_AUD;
 
   /* gop struct related */
   guint gop_size = DEFAULT_GOP_SIZE;
+  guint bframes = 0;
   guint ref_frames = DEFAULT_REF_FRAMES;
-  gboolean gop_updated = FALSE;
 
   /* rate control config */
   D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE rc_mode = DEFAULT_RATE_CONTROL;
   gboolean frame_analysis = DEFAULT_FRAME_ANALYSIS;
-  gboolean rc_flag_updated = FALSE;
   guint bitrate = DEFAULT_BITRATE;
   guint max_bitrate = DEFAULT_MAX_BITRATE;
   guint qvbr_quality = DEFAULT_QVBR_QUALITY;
@@ -463,13 +443,11 @@ struct GstD3D12H265EncPrivate
   guint qp_i = DEFAULT_CQP;
   guint qp_p = DEFAULT_CQP;
   guint qp_b = DEFAULT_CQP;
-  gboolean rc_updated = FALSE;
 
   /* slice mode */
   D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE slice_mode =
       DEFAULT_SLICE_MODE;
   guint slice_partition = DEFAULT_SLICE_PARTITION;
-  gboolean slice_updated = FALSE;
 
   GstD3D12EncoderSeiInsertMode cc_insert = DEFAULT_CC_INSERT;
 };
@@ -508,7 +486,6 @@ static void gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
 static void gst_d3d12_h265_enc_get_property (GObject * object, guint prop_id,
     GValue * value, GParamSpec * pspec);
 
-static gboolean gst_d3d12_h265_enc_start (GstVideoEncoder * encoder);
 static gboolean gst_d3d12_h265_enc_stop (GstVideoEncoder * encoder);
 static gboolean gst_d3d12_h265_enc_transform_meta (GstVideoEncoder * encoder,
     GstVideoCodecFrame * frame, GstMeta * meta);
@@ -517,12 +494,16 @@ static GstCaps *gst_d3d12_h264_enc_getcaps (GstVideoEncoder * encoder,
 static gboolean gst_d3d12_h265_enc_new_sequence (GstD3D12Encoder * encoder,
     ID3D12VideoDevice * video_device, GstVideoCodecState * state,
     GstD3D12EncoderConfig * config);
+static gboolean gst_d3d12_h265_enc_check_reconfigure (GstD3D12Encoder * encoder,
+    ID3D12VideoDevice * video_device, GstD3D12EncoderConfig * config,
+    D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS * seq_flags,
+    gboolean * level_changed);
 static gboolean gst_d3d12_h265_enc_start_frame (GstD3D12Encoder * encoder,
-    ID3D12VideoDevice * video_device, GstVideoCodecFrame * frame,
+    const GstD3D12EncoderFrame * enc_frame,
     D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC * seq_ctrl,
     D3D12_VIDEO_ENCODER_PICTURE_CONTROL_DESC * picture_ctrl,
     D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE * recon_pic,
-    GstD3D12EncoderConfig * config, gboolean * need_new_session);
+    const GstD3D12EncoderConfig * config);
 static gboolean gst_d3d12_h265_enc_end_frame (GstD3D12Encoder * encoder);
 static guint64 gst_d3d12_h265_enc_get_bitstream_size (GstD3D12Encoder * encoder,
     const GstD3D12EncoderConfig * config);
@@ -629,7 +610,7 @@ gst_d3d12_h265_enc_class_init (GstD3D12H265EncClass * klass, gpointer data)
           "Constant QP value for P frames. Used for \"cqp\" rate control",
           1, 51, DEFAULT_CQP, rw_params));
 
-  g_object_class_install_property (object_class, PROP_QP_I,
+  g_object_class_install_property (object_class, PROP_QP_B,
       g_param_spec_uint ("qp-b", "QP B",
           "Constant QP value for B frames. Used for \"cqp\" rate control",
           1, 51, DEFAULT_CQP, rw_params));
@@ -650,6 +631,18 @@ gst_d3d12_h265_enc_class_init (GstD3D12H265EncClass * klass, gpointer data)
       g_param_spec_enum ("cc-insert", "Closed Caption Insert",
           "Closed Caption insert mode", GST_TYPE_D3D12_ENCODER_SEI_INSERT_MODE,
           DEFAULT_CC_INSERT, rw_params));
+
+  /**
+   * GstD3D12H265Enc:b-frames:
+   *
+   * Maximum number of consecutive non-reference B-frames.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_BFRAMES,
+      g_param_spec_uint ("b-frames", "B-Frames",
+          "Maximum number of consecutive B-frames", 0, 16, 0,
+          (GParamFlags) (rw_params | GST_PARAM_MUTABLE_READY)));
 
   std::string long_name = "Direct3D12 H.265 " + std::string (cdata->description)
       + " Encoder";
@@ -673,7 +666,6 @@ gst_d3d12_h265_enc_class_init (GstD3D12H265EncClass * klass, gpointer data)
   gst_caps_unref (doc_caps);
   gst_element_class_add_pad_template (element_class, pad_templ);
 
-  encoder_class->start = GST_DEBUG_FUNCPTR (gst_d3d12_h265_enc_start);
   encoder_class->stop = GST_DEBUG_FUNCPTR (gst_d3d12_h265_enc_stop);
   encoder_class->transform_meta =
       GST_DEBUG_FUNCPTR (gst_d3d12_h265_enc_transform_meta);
@@ -685,6 +677,8 @@ gst_d3d12_h265_enc_class_init (GstD3D12H265EncClass * klass, gpointer data)
   d3d12enc_class->vendor_id = cdata->vendor_id;
   d3d12enc_class->new_sequence =
       GST_DEBUG_FUNCPTR (gst_d3d12_h265_enc_new_sequence);
+  d3d12enc_class->reconfigure =
+      GST_DEBUG_FUNCPTR (gst_d3d12_h265_enc_check_reconfigure);
   d3d12enc_class->start_frame =
       GST_DEBUG_FUNCPTR (gst_d3d12_h265_enc_start_frame);
   d3d12enc_class->end_frame = GST_DEBUG_FUNCPTR (gst_d3d12_h265_enc_end_frame);
@@ -725,7 +719,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
       auto gop_size = g_value_get_uint (value);
       if (gop_size != priv->gop_size) {
         priv->gop_size = gop_size;
-        priv->gop_updated = TRUE;
+        priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_GOP;
       }
       break;
     }
@@ -734,7 +728,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
       auto ref_frames = g_value_get_uint (value);
       if (ref_frames != priv->ref_frames) {
         priv->ref_frames = ref_frames;
-        priv->gop_updated = TRUE;
+        priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_GOP;
       }
       break;
     }
@@ -743,7 +737,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
       auto frame_analysis = g_value_get_boolean (value);
       if (frame_analysis != priv->frame_analysis) {
         priv->frame_analysis = frame_analysis;
-        priv->rc_updated = TRUE;
+        priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -753,7 +747,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
           g_value_get_enum (value);
       if (mode != priv->rc_mode) {
         priv->rc_mode = mode;
-        priv->rc_updated = TRUE;
+        priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -766,7 +760,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
       if (bitrate != priv->bitrate) {
         priv->bitrate = bitrate;
         if (priv->selected_rc_mode != D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -781,7 +775,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
         switch (priv->selected_rc_mode) {
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-            priv->rc_updated = TRUE;
+            priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
             break;
           default:
             break;
@@ -796,7 +790,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
         priv->qvbr_quality = qvbr_quality;
         if (priv->selected_rc_mode ==
             D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR) {
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
         }
       }
       break;
@@ -810,7 +804,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-            priv->rc_updated = TRUE;
+            priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
             break;
           default:
             break;
@@ -827,7 +821,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-            priv->rc_updated = TRUE;
+            priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
             break;
           default:
             break;
@@ -844,7 +838,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
           case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-            priv->rc_updated = TRUE;
+            priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
             break;
           default:
             break;
@@ -858,7 +852,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
       if (qp_i != priv->qp_i) {
         priv->qp_i = qp_i;
         if (priv->selected_rc_mode == D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -868,7 +862,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
       if (qp_p != priv->qp_p) {
         priv->qp_p = qp_p;
         if (priv->selected_rc_mode == D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -878,7 +872,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
       if (qp_b != priv->qp_b) {
         priv->qp_b = qp_b;
         if (priv->selected_rc_mode == D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)
-          priv->rc_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_RC;
       }
       break;
     }
@@ -889,7 +883,7 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
       if (slice_mode != priv->slice_mode) {
         priv->slice_mode = slice_mode;
         if (priv->selected_slice_mode != slice_mode)
-          priv->slice_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_SLICE;
       }
       break;
     }
@@ -900,13 +894,16 @@ gst_d3d12_h265_enc_set_property (GObject * object, guint prop_id,
         priv->slice_partition = slice_partition;
         if (priv->selected_slice_mode !=
             D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME) {
-          priv->slice_updated = TRUE;
+          priv->dirty_flags |= GST_D3D12_ENCODER_DIRTY_SLICE;
         }
       }
       break;
     }
     case PROP_CC_INSERT:
       priv->cc_insert = (GstD3D12EncoderSeiInsertMode) g_value_get_enum (value);
+      break;
+    case PROP_BFRAMES:
+      priv->bframes = g_value_get_uint (value);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -971,7 +968,7 @@ gst_d3d12_h265_enc_get_property (GObject * object, guint prop_id,
       g_value_set_uint (value, priv->qp_p);
       break;
     case PROP_QP_B:
-      g_value_set_uint (value, priv->qp_p);
+      g_value_set_uint (value, priv->qp_b);
       break;
     case PROP_SLICE_MODE:
       g_value_set_enum (value, priv->slice_mode);
@@ -982,23 +979,13 @@ gst_d3d12_h265_enc_get_property (GObject * object, guint prop_id,
     case PROP_CC_INSERT:
       g_value_set_enum (value, priv->cc_insert);
       break;
+    case PROP_BFRAMES:
+      g_value_set_uint (value, priv->bframes);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
   }
-}
-
-static gboolean
-gst_d3d12_h265_enc_start (GstVideoEncoder * encoder)
-{
-  auto self = GST_D3D12_H265_ENC (encoder);
-  auto priv = self->priv;
-
-  GST_DEBUG_OBJECT (self, "Start");
-
-  priv->display_order = 0;
-
-  return GST_VIDEO_ENCODER_CLASS (parent_class)->start (encoder);
 }
 
 static gboolean
@@ -1151,29 +1138,95 @@ gst_d3d12_h264_enc_getcaps (GstVideoEncoder * encoder, GstCaps * filter)
   return supported_caps;
 }
 
+/* HEVC Annex A, Main and Main 10. Indexed by D3D12_VIDEO_ENCODER_LEVELS_HEVC. */
+static const struct
+{
+  guint8 level_idc;
+  guint max_luma_ps;
+  guint max_luma_sr;
+  guint max_br_main;
+  guint max_br_high;
+  guint max_slices;
+} level_limits[] = {
+  /* *INDENT-OFF* */
+  { GST_H265_LEVEL_L1,      36864,     552960,    128,      0,  16 },
+  { GST_H265_LEVEL_L2,     122880,    3686400,   1500,      0,  16 },
+  { GST_H265_LEVEL_L2_1,   245760,    7372800,   3000,      0,  20 },
+  { GST_H265_LEVEL_L3,     552960,   16588800,   6000,      0,  30 },
+  { GST_H265_LEVEL_L3_1,   983040,   33177600,  10000,      0,  40 },
+  { GST_H265_LEVEL_L4,    2228224,   66846720,  12000,  30000,  75 },
+  { GST_H265_LEVEL_L4_1,  2228224,  133693440,  20000,  50000,  75 },
+  { GST_H265_LEVEL_L5,    8912896,  267386880,  25000, 100000, 200 },
+  { GST_H265_LEVEL_L5_1,  8912896,  534773760,  40000, 160000, 200 },
+  { GST_H265_LEVEL_L5_2,  8912896, 1069547520,  60000, 240000, 200 },
+  { GST_H265_LEVEL_L6,   35651584, 1069547520,  60000, 240000, 600 },
+  { GST_H265_LEVEL_L6_1, 35651584, 2139095040, 120000, 480000, 600 },
+  { GST_H265_LEVEL_L6_2, 35651584, 4278190080, 240000, 800000, 600 },
+  /* *INDENT-ON* */
+};
+
+static gboolean
+gst_d3d12_h265_enc_select_level (GstD3D12H265Enc * self,
+    const GstD3D12EncoderConfig * config,
+    const D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC & resolution)
+{
+  auto priv = self->priv;
+  const auto & fps = config->rate_control.TargetFrameRate;
+  guint64 width = resolution.Width;
+  guint64 height = resolution.Height;
+  auto samples = width * height;
+  auto sample_rate = gst_util_uint64_scale_ceil (samples, fps.Numerator,
+      fps.Denominator);
+  auto bitrate = config->GetMaxBitrate ();
+
+  /* The driver may suggest a level that doesn't cover the sample rate. */
+  for (guint i = priv->level_tier.Level; i < G_N_ELEMENTS (level_limits); i++) {
+    const auto & limits = level_limits[i];
+    if (samples > limits.max_luma_ps || sample_rate > limits.max_luma_sr ||
+        width * width > 8 * limits.max_luma_ps ||
+        height * height > 8 * limits.max_luma_ps) {
+      continue;
+    }
+
+    /* For byte-based partitioning max_subregions is only a buffer limit. */
+    if (priv->selected_slice_mode !=
+        D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_BYTES_PER_SUBREGION &&
+        config->max_subregions > limits.max_slices) {
+      continue;
+    }
+
+    guint max_dpb_size = 6;
+    if (samples <= limits.max_luma_ps / 4)
+      max_dpb_size = 16;
+    else if (samples <= limits.max_luma_ps / 2)
+      max_dpb_size = 12;
+    else if (samples <= 3 * limits.max_luma_ps / 4)
+      max_dpb_size = 8;
+    if (priv->selected_ref_frames + 1 > max_dpb_size)
+      continue;
+
+    /* The NAL bitrate factor is 1100 for both Main and Main 10. */
+    auto tier = priv->level_tier.Tier;
+    if (bitrate > 1100 * limits.max_br_main)
+      tier = D3D12_VIDEO_ENCODER_TIER_HEVC_HIGH;
+    if (tier == D3D12_VIDEO_ENCODER_TIER_HEVC_HIGH &&
+        (!limits.max_br_high || bitrate > 1100 * limits.max_br_high)) {
+      continue;
+    }
+
+    priv->level_tier.Level = (D3D12_VIDEO_ENCODER_LEVELS_HEVC) i;
+    priv->level_tier.Tier = tier;
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
 static void
 gst_d3d12_h265_enc_build_profile_tier_level (GstD3D12H265Enc * self)
 {
   auto priv = self->priv;
   auto & ptl = priv->ptl;
-  /* *INDENT-OFF* */
-  static const std::unordered_map<D3D12_VIDEO_ENCODER_LEVELS_HEVC, guint8>
-      level_map = {
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_1, GST_H265_LEVEL_L1},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_2, GST_H265_LEVEL_L2},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_21, GST_H265_LEVEL_L2_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_3, GST_H265_LEVEL_L3},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_31, GST_H265_LEVEL_L3_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_4, GST_H265_LEVEL_L4},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_41, GST_H265_LEVEL_L4_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_5, GST_H265_LEVEL_L5},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_51, GST_H265_LEVEL_L5_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_52, GST_H265_LEVEL_L5_2},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_6, GST_H265_LEVEL_L6},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_61, GST_H265_LEVEL_L6_1},
-    {D3D12_VIDEO_ENCODER_LEVELS_HEVC_62, GST_H265_LEVEL_L6_2},
-  };
-  /* *INDENT-ON* */
 
   ptl = { };
   ptl.profile_space = 0;
@@ -1184,11 +1237,24 @@ gst_d3d12_h265_enc_build_profile_tier_level (GstD3D12H265Enc * self)
 
   ptl.profile_compatibility_flag[1] = 1;
   ptl.profile_compatibility_flag[2] = 1;
-  ptl.progressive_source_flag = 1;
-  ptl.interlaced_source_flag = 0;
+
+  auto mode = GST_VIDEO_INFO_INTERLACE_MODE (&priv->info);
+  if (mode == GST_VIDEO_INTERLACE_MODE_PROGRESSIVE) {
+    ptl.progressive_source_flag = 1;
+    ptl.interlaced_source_flag = 0;
+  } else if (mode == GST_VIDEO_INTERLACE_MODE_INTERLEAVED) {
+    ptl.progressive_source_flag = 0;
+    ptl.interlaced_source_flag = 1;
+  } else {
+    /* For mixed input, set both flags to signal the scan type
+     * in the picture timing SEI of each picture */
+    ptl.progressive_source_flag = 1;
+    ptl.interlaced_source_flag = 1;
+  }
+
   ptl.non_packed_constraint_flag = 0;
   ptl.frame_only_constraint_flag = 1;
-  ptl.level_idc = level_map.at (priv->level_tier.Level);
+  ptl.level_idc = level_limits[priv->level_tier.Level].level_idc;
 }
 
 static gboolean
@@ -1209,8 +1275,8 @@ gst_d3d12_h265_enc_build_vps (GstD3D12H265Enc * self)
   vps.profile_tier_level = priv->ptl;
   vps.sub_layer_ordering_info_present_flag = 0;
   vps.max_dec_pic_buffering_minus1[0] = priv->selected_ref_frames;
-  /* TODO: increase if B frame is enabled */
-  vps.max_num_reorder_pics[0] = 0;
+  vps.max_num_reorder_pics[0] =
+      priv->gop_struct_hevc.PPicturePeriod > 1 ? 1 : 0;
   vps.max_latency_increase_plus1[0] = 0;
   vps.max_layer_id = 0;
   vps.num_layer_sets_minus1 = 0;
@@ -1315,17 +1381,15 @@ gst_d3d12_h265_enc_build_sps (GstD3D12H265Enc * self, const GstVideoInfo * info,
   sps.max_transform_hierarchy_depth_intra =
       config_hevc.max_transform_hierarchy_depth_intra;
   sps.scaling_list_enabled_flag = 0;
-  if ((config_hevc.ConfigurationFlags &
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_USE_ASYMETRIC_MOTION_PARTITION)
-      != 0) {
+  if (has_flag (config_hevc.ConfigurationFlags,
+          CODEC_CONFIG_FLAG (HEVC, USE_ASYMETRIC_MOTION_PARTITION))) {
     sps.amp_enabled_flag = 1;
   } else {
     sps.amp_enabled_flag = 0;
   }
 
-  if ((config_hevc.ConfigurationFlags &
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_ENABLE_SAO_FILTER)
-      != 0) {
+  if (has_flag (config_hevc.ConfigurationFlags,
+          CODEC_CONFIG_FLAG (HEVC, ENABLE_SAO_FILTER))) {
     sps.sample_adaptive_offset_enabled_flag = 1;
   } else {
     sps.sample_adaptive_offset_enabled_flag = 0;
@@ -1375,7 +1439,7 @@ gst_d3d12_h265_enc_build_sps (GstD3D12H265Enc * self, const GstVideoInfo * info,
   vui.chroma_loc_info_present_flag = 0;
   vui.neutral_chroma_indication_flag = 0;
   vui.field_seq_flag = 0;
-  vui.frame_field_info_present_flag = 0;
+  vui.frame_field_info_present_flag = GST_VIDEO_INFO_IS_INTERLACED (info);
   vui.default_display_window_flag = 0;
   if (info->fps_n > 0 && info->fps_d > 0) {
     vui.timing_info_present_flag = 1;
@@ -1415,10 +1479,9 @@ gst_d3d12_h265_enc_build_pps (GstD3D12H265Enc * self, guint num_ref)
   auto priv = self->priv;
   const auto & config_hevc = priv->config_hevc;
 
-  /* Driver does not seem to use num_ref_idx_active_override_flag.
-   * Needs multiple PPS to signal ref pics */
-  /* TODO: make more PPS for L1 ref pics */
-  guint num_pps = MAX (1, num_ref);
+  /* Without slice header overrides we need one PPS per L0 reference count.
+   * B-frames use a single L1 reference. */
+  guint num_pps = priv->use_ref_idx_override ? 1 : MAX (1, num_ref);
   priv->pps.resize (num_pps);
   for (size_t i = 0; i < priv->pps.size (); i++) {
     guint8 pps_buf[1024] = { 0, };
@@ -1436,20 +1499,18 @@ gst_d3d12_h265_enc_build_pps (GstD3D12H265Enc * self, guint num_ref)
     pps.sign_data_hiding_enabled_flag = 0;
     pps.cabac_init_present_flag = 1;
     pps.num_ref_idx_l0_default_active_minus1 = i;
-    /* FIXME: support B frame */
+    /* B-frames use only one future reference. */
     pps.num_ref_idx_l1_default_active_minus1 = 0;
     pps.init_qp_minus26 = 0;
-    if ((config_hevc.ConfigurationFlags &
-            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_USE_CONSTRAINED_INTRAPREDICTION)
-        != 0) {
+    if (has_flag (config_hevc.ConfigurationFlags,
+            CODEC_CONFIG_FLAG (HEVC, USE_CONSTRAINED_INTRAPREDICTION))) {
       pps.constrained_intra_pred_flag = 1;
     } else {
       pps.constrained_intra_pred_flag = 0;
     }
 
-    if ((config_hevc.ConfigurationFlags &
-            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_ENABLE_TRANSFORM_SKIPPING)
-        != 0) {
+    if (has_flag (config_hevc.ConfigurationFlags,
+            CODEC_CONFIG_FLAG (HEVC, ENABLE_TRANSFORM_SKIPPING))) {
       pps.transform_skip_enabled_flag = 1;
     } else {
       pps.transform_skip_enabled_flag = 0;
@@ -1466,9 +1527,8 @@ gst_d3d12_h265_enc_build_pps (GstD3D12H265Enc * self, guint num_ref)
     pps.tiles_enabled_flag = 0;
     pps.entropy_coding_sync_enabled_flag = 0;
 
-    if ((config_hevc.ConfigurationFlags &
-            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_DISABLE_LOOP_FILTER_ACROSS_SLICES)
-        != 0) {
+    if (has_flag (config_hevc.ConfigurationFlags,
+            CODEC_CONFIG_FLAG (HEVC, DISABLE_LOOP_FILTER_ACROSS_SLICES))) {
       pps.loop_filter_across_slices_enabled_flag = 0;
     } else {
       pps.loop_filter_across_slices_enabled_flag = 1;
@@ -1481,7 +1541,6 @@ gst_d3d12_h265_enc_build_pps (GstD3D12H265Enc * self, guint num_ref)
     pps.tc_offset_div2 = 0;
 
     pps.scaling_list_data_present_flag = 0;
-    /* TODO: need modification if B frame is enabled ? */
     pps.lists_modification_present_flag = 0;
     pps.log2_parallel_merge_level_minus2 = 0;
     pps.slice_segment_header_extension_present_flag = 0;
@@ -1528,7 +1587,6 @@ gst_d3d12_h265_enc_get_max_ref_frames (GstD3D12H265Enc * self)
     GST_INFO_OBJECT (self, "User requested all-intra coding");
     ref_frames = 0;
   } else {
-    /* TODO: at least 2 ref frames if B frame is enabled */
     if (ref_frames != 0)
       ref_frames = MIN (ref_frames, max_ref_frames);
     else
@@ -1545,7 +1603,7 @@ gst_d3d12_h265_enc_update_gop (GstD3D12H265Enc * self,
 {
   auto priv = self->priv;
 
-  if (seq_flags && !priv->gop_updated)
+  if (seq_flags && !has_flag (priv->dirty_flags, GST_D3D12_ENCODER_DIRTY_GOP))
     return TRUE;
 
   auto ref_frames = gst_d3d12_h265_enc_get_max_ref_frames (self);
@@ -1553,13 +1611,22 @@ gst_d3d12_h265_enc_update_gop (GstD3D12H265Enc * self,
   if (ref_frames == 0)
     gop_size = 1;
 
-  priv->last_pps_id = 0;
+  auto bframes = gst_d3d12_encoder_reset_gop (GST_D3D12_ENCODER (self),
+      gop_size);
+  if (bframes) {
+    /* Keep both anchors in the DPB while encoding the intervening B-frames. */
+    ref_frames = MAX (ref_frames, 2u);
+    ref_frames =
+        MIN (ref_frames, priv->pic_ctrl_support.MaxL0ReferencesForB + 1);
+  }
+
+  priv->max_pps_id_sent = 0;
 
   auto prev_gop_struct = priv->gop.GetGopStruct ();
   auto prev_ref_frames = priv->selected_ref_frames;
 
   priv->selected_ref_frames = ref_frames;
-  priv->gop.Init (gop_size);
+  priv->gop.Init (gop_size, bframes);
   priv->gop_struct_hevc = priv->gop.GetGopStruct ();
 
   if (seq_flags) {
@@ -1578,8 +1645,6 @@ gst_d3d12_h265_enc_update_gop (GstD3D12H265Enc * self,
       priv->gop_struct_hevc.PPicturePeriod,
       priv->gop_struct_hevc.log2_max_pic_order_cnt_lsb_minus4);
 
-  priv->gop_updated = FALSE;
-
   return TRUE;
 }
 
@@ -1597,12 +1662,11 @@ gst_d3d12_h265_enc_update_rate_control (GstD3D12H265Enc * self,
     D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP,
   };
 
-  if (seq_flags && !priv->rc_updated)
+  if (seq_flags && !has_flag (priv->dirty_flags, GST_D3D12_ENCODER_DIRTY_RC))
     return TRUE;
 
   GstD3D12EncoderConfig prev_config = *config;
 
-  config->rate_control.Flags = D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_NONE;
   UINT64 bitrate = priv->bitrate;
   if (bitrate == 0)
     bitrate = DEFAULT_BITRATE;
@@ -1737,8 +1801,6 @@ gst_d3d12_h265_enc_update_rate_control (GstD3D12H265Enc * self,
     }
   }
 
-  priv->rc_updated = FALSE;
-
   return TRUE;
 }
 
@@ -1746,11 +1808,12 @@ static gboolean
 gst_d3d12_h265_enc_update_slice (GstD3D12H265Enc * self,
     ID3D12VideoDevice * video_device, GstD3D12EncoderConfig * config,
     D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS * seq_flags,
+    const D3D12_VIDEO_ENCODER_LEVEL_SETTING & level,
     D3D12_VIDEO_ENCODER_SUPPORT_FLAGS * support_flags)
 {
   auto priv = self->priv;
 
-  if (seq_flags && !priv->slice_updated)
+  if (seq_flags && !has_flag (priv->dirty_flags, GST_D3D12_ENCODER_DIRTY_SLICE))
     return TRUE;
 
   auto encoder = GST_D3D12_ENCODER (self);
@@ -1792,7 +1855,7 @@ gst_d3d12_h265_enc_update_slice (GstD3D12H265Enc * self,
         feature_layout = { };
     feature_layout.Codec = D3D12_VIDEO_ENCODER_CODEC_HEVC;
     feature_layout.Profile = config->profile_desc;
-    feature_layout.Level = config->level;
+    feature_layout.Level = level;
     feature_layout.SubregionMode = priv->slice_mode;
     hr = video_device->CheckFeatureSupport
         (D3D12_FEATURE_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE,
@@ -1804,7 +1867,7 @@ gst_d3d12_h265_enc_update_slice (GstD3D12H265Enc * self,
       hr = video_device->CheckFeatureSupport
           (D3D12_FEATURE_VIDEO_ENCODER_SUPPORT, &support, sizeof (support));
       if (gst_d3d12_result (hr, encoder->device)
-          && CHECK_SUPPORT_FLAG (support.SupportFlags, GENERAL_SUPPORT_OK)
+          && has_flag (support.SupportFlags, SUPPORT_FLAG (GENERAL_SUPPORT_OK))
           && support.ValidationFlags == D3D12_VIDEO_ENCODER_VALIDATION_FLAG_NONE
           && limits.MaxSubregionsNumber > 1
           && limits.SubregionBlockPixelsSize > 0) {
@@ -1913,8 +1976,6 @@ gst_d3d12_h265_enc_update_slice (GstD3D12H265Enc * self,
         D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_SUBREGION_LAYOUT_CHANGE;
   }
 
-  priv->slice_updated = FALSE;
-
   return TRUE;
 }
 
@@ -1925,6 +1986,10 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
 {
   auto encoder = GST_D3D12_ENCODER (self);
   auto priv = self->priv;
+
+  if (seq_flags && priv->dirty_flags == GST_D3D12_ENCODER_DIRTY_NONE)
+    return TRUE;
+
   auto prev_config = *config;
   auto prev_level = priv->level_tier;
 
@@ -1936,9 +2001,12 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
     return FALSE;
   }
 
+  config->rate_control.Flags = D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_NONE;
+
   D3D12_FEATURE_DATA_VIDEO_ENCODER_SUPPORT support = { };
   D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOLUTION_SUPPORT_LIMITS limits = { };
   D3D12_VIDEO_ENCODER_PROFILE_HEVC suggested_profile = priv->profile_hevc;
+  D3D12_VIDEO_ENCODER_LEVEL_TIER_CONSTRAINTS_HEVC suggested_level;
 
   support.Codec = D3D12_VIDEO_ENCODER_CODEC_HEVC;
   support.InputFormat = config->encoder_format;
@@ -1954,7 +2022,8 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
   support.pResolutionDependentSupport = &limits;
   support.SuggestedProfile.DataSize = sizeof (suggested_profile);
   support.SuggestedProfile.pHEVCProfile = &suggested_profile;
-  support.SuggestedLevel = config->level;
+  support.SuggestedLevel.DataSize = sizeof (suggested_level);
+  support.SuggestedLevel.pHEVCLevelSetting = &suggested_level;
 
   auto hr = video_device->CheckFeatureSupport
       (D3D12_FEATURE_VIDEO_ENCODER_SUPPORT, &support, sizeof (support));
@@ -1962,7 +2031,7 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
   /* This is our minimum/simplest configuration
    * TODO: negotiate again depending on validation flags */
   if (!gst_d3d12_result (hr, encoder->device) ||
-      !CHECK_SUPPORT_FLAG (support.SupportFlags, GENERAL_SUPPORT_OK) ||
+      !has_flag (support.SupportFlags, SUPPORT_FLAG (GENERAL_SUPPORT_OK)) ||
       (support.ValidationFlags != D3D12_VIDEO_ENCODER_VALIDATION_FLAG_NONE)) {
     GST_ERROR_OBJECT (self, "Couldn't query encoder support, 0x%x, 0x%x, 0x%x",
         (guint) hr, support.SupportFlags, support.ValidationFlags);
@@ -1985,24 +2054,15 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
       limits.SubregionBlockPixelsSize) * limits.SubregionBlockPixelsSize;
 
   /* Update rate control flags based on support flags */
-  if (priv->frame_analysis) {
-    if (CHECK_SUPPORT_FLAG (support.SupportFlags,
-            RATE_CONTROL_FRAME_ANALYSIS_AVAILABLE)) {
-      GST_INFO_OBJECT (self, "Frame analysis is enabled as requested");
-      config->rate_control.Flags |=
-          D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_FRAME_ANALYSIS;
-    } else {
-      GST_INFO_OBJECT (self, "Frame analysis is not supported");
-    }
-  }
+  config->frame_analysis = priv->frame_analysis;
 
   if (priv->qp_init > 0) {
     switch (priv->selected_rc_mode) {
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-        if (CHECK_SUPPORT_FLAG (support.SupportFlags,
-                RATE_CONTROL_INITIAL_QP_AVAILABLE)) {
+        if (has_flag (support.SupportFlags,
+                SUPPORT_FLAG (RATE_CONTROL_INITIAL_QP_AVAILABLE))) {
           GST_INFO_OBJECT (self, "Initial QP %d is enabled as requested",
               priv->qp_init);
           config->rate_control.Flags |=
@@ -2021,8 +2081,8 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
       case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
-        if (CHECK_SUPPORT_FLAG (support.SupportFlags,
-                RATE_CONTROL_ADJUSTABLE_QP_RANGE_AVAILABLE)) {
+        if (has_flag (support.SupportFlags,
+                SUPPORT_FLAG (RATE_CONTROL_ADJUSTABLE_QP_RANGE_AVAILABLE))) {
           GST_INFO_OBJECT (self, "QP range [%d, %d] is enabled as requested",
               priv->qp_min, priv->qp_max);
           config->rate_control.Flags |=
@@ -2037,7 +2097,8 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
   }
 
   if (seq_flags) {
-    if (prev_config.rate_control.Flags != config->rate_control.Flags) {
+    if (prev_config.frame_analysis != config->frame_analysis ||
+        prev_config.rate_control.Flags != config->rate_control.Flags) {
       GST_DEBUG_OBJECT (self, "Rate control flag updated");
       *seq_flags |=
           D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_RATE_CONTROL_CHANGE;
@@ -2045,19 +2106,33 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
   }
 
   if (!gst_d3d12_h265_enc_update_slice (self, video_device, config,
-          seq_flags, &support.SupportFlags)) {
+          seq_flags, support.SuggestedLevel, &support.SupportFlags)) {
     return FALSE;
   }
 
   config->support_flags = support.SupportFlags;
+  gst_d3d12_encoder_configure_rate_control (encoder, &support,
+      priv->selected_slice_mode, seq_flags);
 
-  bool gop_updated = !seq_flags ||
-      (*seq_flags &
-      D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_GOP_SEQUENCE_CHANGE) != 0;
+  if (!seq_flags ||
+      *seq_flags != D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE) {
+    /* Avoid restarting the session when the bitrate decreases. */
+    if (seq_flags) {
+      priv->level_tier.Level = MAX (priv->level_tier.Level, prev_level.Level);
+      priv->level_tier.Tier = MAX (priv->level_tier.Tier, prev_level.Tier);
+    }
+
+    if (!gst_d3d12_h265_enc_select_level (self, config, coded_resolution)) {
+      GST_ERROR_OBJECT (self, "Couldn't select HEVC level and tier");
+      return FALSE;
+    }
+  }
+
+  bool gop_updated = !seq_flags || has_flag (*seq_flags,
+      D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_GOP_SEQUENCE_CHANGE);
 
   if (gop_updated || priv->level_tier.Level != prev_level.Level ||
       priv->level_tier.Tier != prev_level.Tier) {
-    priv->gop.ForceKeyUnit ();
     gst_d3d12_h265_enc_build_profile_tier_level (self);
     gst_d3d12_h265_enc_build_vps (self);
     gst_d3d12_h265_enc_build_sps (self, &priv->info, &coded_resolution,
@@ -2066,8 +2141,8 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
   }
 
   if (gop_updated) {
-    bool array_of_textures = !CHECK_SUPPORT_FLAG (config->support_flags,
-        RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS);
+    bool array_of_textures = !has_flag (config->support_flags,
+        SUPPORT_FLAG (RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS));
     auto dpb = std::make_unique < GstD3D12H265EncDpb > (encoder->device,
         config->encoder_format, config->resolution.Width,
         config->resolution.Height, priv->selected_ref_frames,
@@ -2082,6 +2157,8 @@ gst_d3d12_h265_enc_reconfigure (GstD3D12H265Enc * self,
     priv->dpb = nullptr;
     priv->dpb = std::move (dpb);
   }
+
+  priv->dirty_flags = GST_D3D12_ENCODER_DIRTY_NONE;
 
   return TRUE;
 }
@@ -2133,6 +2210,28 @@ gst_d3d12_h265_enc_new_sequence (GstD3D12Encoder * encoder,
     config->encoder_format = DXGI_FORMAT_P010;
   }
 
+  /* Registration selects a supported configuration with 8x8 MinCU.
+   * Following NVENC's preset behavior (16x16 for P1-P5 and 8x8 for
+   * P6-P7), try 16x16 for faster encoding without changing the CTU
+   * or TU sizes. */
+  if (config->quality_vs_speed < 75) {
+    auto candidate = priv->config_support;
+    candidate.SupportFlags = CODEC_SUPPORT_FLAG (HEVC, NONE);
+    candidate.MinLumaCodingUnitSize =
+        D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_16x16;
+
+    D3D12_FEATURE_DATA_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT query = { };
+    query.Codec = D3D12_VIDEO_ENCODER_CODEC_HEVC;
+    query.Profile = config->profile_desc;
+    query.CodecSupportLimits.DataSize = sizeof (candidate);
+    query.CodecSupportLimits.pHEVCSupport = &candidate;
+    auto hr = video_device->CheckFeatureSupport
+        (D3D12_FEATURE_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT,
+        &query, sizeof (query));
+    if (SUCCEEDED (hr) && query.IsSupported)
+      priv->config_support = candidate;
+  }
+
   auto caps = gst_caps_new_simple ("video/x-h265",
       "alignment", G_TYPE_STRING, "au", "profile", G_TYPE_STRING, profile_str,
       "stream-format", G_TYPE_STRING, "byte-stream", nullptr);
@@ -2141,8 +2240,7 @@ gst_d3d12_h265_enc_new_sequence (GstD3D12Encoder * encoder,
       state);
   gst_video_codec_state_unref (output_state);
 
-  priv->config_hevc.ConfigurationFlags =
-      D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_NONE;
+  priv->config_hevc.ConfigurationFlags = CODEC_CONFIG_FLAG (HEVC, NONE);
   priv->config_hevc.MinLumaCodingUnitSize =
       priv->config_support.MinLumaCodingUnitSize;
   priv->config_hevc.MaxLumaCodingUnitSize =
@@ -2156,11 +2254,14 @@ gst_d3d12_h265_enc_new_sequence (GstD3D12Encoder * encoder,
   priv->config_hevc.max_transform_hierarchy_depth_intra =
       priv->config_support.max_transform_hierarchy_depth_intra;
 
-  if ((priv->config_support.SupportFlags &
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_ASYMETRIC_MOTION_PARTITION_REQUIRED)
-      != 0) {
+  priv->use_ref_idx_override = has_flag (priv->config_support.SupportFlags,
+      CODEC_SUPPORT_FLAG (HEVC,
+          NUM_REF_IDX_ACTIVE_OVERRIDE_FLAG_SLICE_SUPPORT));
+
+  if (has_flag (priv->config_support.SupportFlags,
+          CODEC_SUPPORT_FLAG (HEVC, ASYMETRIC_MOTION_PARTITION_REQUIRED))) {
     priv->config_hevc.ConfigurationFlags |=
-        D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_USE_ASYMETRIC_MOTION_PARTITION;
+        CODEC_CONFIG_FLAG (HEVC, USE_ASYMETRIC_MOTION_PARTITION);
   }
 
   GST_DEBUG_OBJECT (self, "Codec config, "
@@ -2186,6 +2287,16 @@ gst_d3d12_h265_enc_new_sequence (GstD3D12Encoder * encoder,
   if (!gst_d3d12_result (hr, encoder->device) || !feature_pic_ctrl.IsSupported) {
     GST_ERROR_OBJECT (self, "Couldn't query picture control support");
     return FALSE;
+  }
+
+  if (priv->bframes) {
+    const auto & support = priv->pic_ctrl_support;
+    if (!support.MaxL0ReferencesForP || !support.MaxL0ReferencesForB ||
+        !support.MaxL1ReferencesForB || support.MaxDPBCapacity < 2) {
+      GST_WARNING_OBJECT (self, "B-frames not supported, disabling");
+    } else {
+      config->max_bframes = priv->bframes;
+    }
   }
 
   config->resolution.Width = ((info->width + cdata->width_multiple - 1) /
@@ -2249,76 +2360,55 @@ gst_d3d12_h265_enc_foreach_caption_meta (GstBuffer * buffer, GstMeta ** meta,
 }
 
 static gboolean
-gst_d3d12_h265_enc_start_frame (GstD3D12Encoder * encoder,
-    ID3D12VideoDevice * video_device, GstVideoCodecFrame * frame,
-    D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC * seq_ctrl,
-    D3D12_VIDEO_ENCODER_PICTURE_CONTROL_DESC * picture_ctrl,
-    D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE * recon_pic,
-    GstD3D12EncoderConfig * config, gboolean * need_new_session)
+gst_d3d12_h265_enc_check_reconfigure (GstD3D12Encoder * encoder,
+    ID3D12VideoDevice * video_device, GstD3D12EncoderConfig * config,
+    D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS * seq_flags,
+    gboolean * level_changed)
 {
   auto self = GST_D3D12_H265_ENC (encoder);
   auto priv = self->priv;
+
+  std::lock_guard < std::mutex > lk (priv->prop_lock);
+  auto prev_level = priv->level_tier;
+  if (!gst_d3d12_h265_enc_reconfigure (self, video_device, config, seq_flags))
+    return FALSE;
+
+  *level_changed = priv->level_tier.Level != prev_level.Level ||
+      priv->level_tier.Tier != prev_level.Tier;
+
+  return TRUE;
+}
+
+static gboolean
+gst_d3d12_h265_enc_start_frame (GstD3D12Encoder * encoder,
+    const GstD3D12EncoderFrame * enc_frame,
+    D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC * seq_ctrl,
+    D3D12_VIDEO_ENCODER_PICTURE_CONTROL_DESC * picture_ctrl,
+    D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE * recon_pic,
+    const GstD3D12EncoderConfig * config)
+{
+  auto self = GST_D3D12_H265_ENC (encoder);
+  auto priv = self->priv;
+  auto frame = enc_frame->frame;
   static guint8 aud_data[] = {
     0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50
   };
 
-  *need_new_session = FALSE;
-
   std::lock_guard < std::mutex > lk (priv->prop_lock);
-  seq_ctrl->Flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE;
-
-  /* Reset GOP struct on force-keyunit */
-  if (GST_VIDEO_CODEC_FRAME_IS_FORCE_KEYFRAME (frame)) {
-    GST_DEBUG_OBJECT (self, "Force keyframe requested");
-    priv->gop.ForceKeyUnit ();
-  }
-
-  auto prev_level = priv->level_tier;
-  if (!gst_d3d12_h265_enc_reconfigure (self, video_device, config,
-          &seq_ctrl->Flags)) {
-    GST_ERROR_OBJECT (self, "Reconfigure failed");
-    return FALSE;
-  }
-
-  if (seq_ctrl->Flags != D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE) {
-    *need_new_session =
-        gst_d3d12_encoder_check_needs_new_session (config->support_flags,
-        seq_ctrl->Flags);
-  }
-
-  if (priv->level_tier.Level != prev_level.Level ||
-      priv->level_tier.Tier != prev_level.Tier) {
-    *need_new_session = TRUE;
-  }
-
-  if (*need_new_session) {
-    seq_ctrl->Flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE;
-
-    GST_DEBUG_OBJECT (self, "Needs new session, forcing IDR");
-    priv->gop.ForceKeyUnit ();
-  }
-
-  priv->gop.FillPicCtrl (priv->pic_control_hevc);
-
-  if (priv->pic_control_hevc.FrameType ==
-      D3D12_VIDEO_ENCODER_FRAME_TYPE_HEVC_IDR_FRAME) {
-    GST_LOG_OBJECT (self, "Sync point at frame %" G_GUINT64_FORMAT,
-        priv->display_order);
-    GST_VIDEO_CODEC_FRAME_SET_SYNC_POINT (frame);
-  }
+  priv->gop.FillPicCtrl (enc_frame, priv->pic_control_hevc);
 
   seq_ctrl->IntraRefreshConfig.Mode =
       D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE_NONE;
   seq_ctrl->IntraRefreshConfig.IntraRefreshDuration = 0;
-  seq_ctrl->RateControl = config->rate_control;
+  seq_ctrl->RateControl = config->effective_rate_control;
   seq_ctrl->PictureTargetResolution = config->resolution;
   seq_ctrl->SelectedLayoutMode = priv->selected_slice_mode;
   seq_ctrl->FrameSubregionsLayoutData = config->layout;
   seq_ctrl->CodecGopSequence = config->gop_struct;
 
   picture_ctrl->IntraRefreshFrameIndex = 0;
-  /* TODO: b frame can be non-reference picture */
-  picture_ctrl->Flags = priv->selected_ref_frames > 0 ?
+  picture_ctrl->Flags = priv->selected_ref_frames > 0 &&
+      enc_frame->type != GST_D3D12_ENCODER_FRAME_B ?
       D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_USED_AS_REFERENCE_PICTURE :
       D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_NONE;
   picture_ctrl->PictureControlCodecData.DataSize =
@@ -2328,19 +2418,37 @@ gst_d3d12_h265_enc_start_frame (GstD3D12Encoder * encoder,
   if (!priv->dpb->StartFrame (picture_ctrl->Flags ==
           D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_USED_AS_REFERENCE_PICTURE,
           &priv->pic_control_hevc, recon_pic, &picture_ctrl->ReferenceFrames,
-          priv->display_order)) {
+          enc_frame->display_order)) {
     GST_ERROR_OBJECT (self, "Start frame failed");
     return FALSE;
   }
 
-  priv->display_order++;
+  auto & ctrl = priv->pic_control_hevc;
 
-  priv->pic_control_hevc.Flags =
-      D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA_HEVC_FLAG_NONE;
-  /* FIXME: count L1 too */
-  priv->pic_control_hevc.slice_pic_parameter_set_id =
-      priv->pic_control_hevc.List0ReferenceFramesCount > 1 ?
-      priv->pic_control_hevc.List0ReferenceFramesCount - 1 : 0;
+  /* A device may support two pictures in the DPB but only one L0
+   * reference for P-frames. Keep the most recent references. */
+  if (enc_frame->type == GST_D3D12_ENCODER_FRAME_P) {
+    auto & count = ctrl.List0ReferenceFramesCount;
+    auto max_refs = priv->pic_ctrl_support.MaxL0ReferencesForP;
+    for (UINT i = max_refs; i < count; i++) {
+      auto idx = ctrl.pList0ReferenceFrames[i];
+      ctrl.pReferenceFramesReconPictureDescriptors[idx].IsRefUsedByCurrentPic =
+          FALSE;
+    }
+    count = MIN (count, max_refs);
+  }
+
+  ctrl.Flags = PIC_CTRL_FLAG (HEVC, NONE);
+  ctrl.slice_pic_parameter_set_id = 0;
+  if (ctrl.List0ReferenceFramesCount > 1) {
+    if (priv->use_ref_idx_override) {
+      ctrl.Flags = PIC_CTRL_FLAG (HEVC,
+          REQUEST_NUM_REF_IDX_ACTIVE_OVERRIDE_FLAG_SLICE);
+    } else {
+      ctrl.slice_pic_parameter_set_id = ctrl.List0ReferenceFramesCount - 1;
+    }
+  }
+
   priv->pic_control_hevc.List0RefPicModificationsCount = 0;
   priv->pic_control_hevc.pList0RefPicModifications = nullptr;
   priv->pic_control_hevc.List1RefPicModificationsCount = 0;
@@ -2375,9 +2483,9 @@ gst_d3d12_h265_enc_start_frame (GstD3D12Encoder * encoder,
     gst_buffer_unmap (output_buf, &map_info);
     frame->output_buffer = output_buf;
 
-    priv->last_pps_id = 0;
-  } else if (priv->pic_control_hevc.slice_pic_parameter_set_id !=
-      priv->last_pps_id) {
+    priv->max_pps_id_sent = 0;
+  } else if (priv->pic_control_hevc.slice_pic_parameter_set_id >
+      priv->max_pps_id_sent) {
     const auto & cur_pps =
         priv->pps[priv->pic_control_hevc.slice_pic_parameter_set_id];
     auto buf_size = cur_pps.bytes.size ();
@@ -2399,7 +2507,7 @@ gst_d3d12_h265_enc_start_frame (GstD3D12Encoder * encoder,
     gst_buffer_unmap (output_buf, &map_info);
     frame->output_buffer = output_buf;
 
-    priv->last_pps_id = priv->pic_control_hevc.slice_pic_parameter_set_id;
+    priv->max_pps_id_sent = priv->pic_control_hevc.slice_pic_parameter_set_id;
   } else if (priv->aud) {
     auto buf_size = sizeof (aud_data);
     auto output_buf = gst_buffer_new_and_alloc (buf_size);
@@ -2408,6 +2516,26 @@ gst_d3d12_h265_enc_start_frame (GstD3D12Encoder * encoder,
     memcpy (map_info.data, aud_data, sizeof (aud_data));
     gst_buffer_unmap (output_buf, &map_info);
     frame->output_buffer = output_buf;
+  }
+
+  if (GST_VIDEO_INFO_IS_INTERLACED (&priv->info)) {
+    auto pic_struct = gst_d3d12_encoder_get_pic_struct (&priv->info,
+        frame->input_buffer);
+    guint8 source_scan_type = pic_struct == GST_D3D12_ENCODER_PIC_STRUCT_FRAME;
+    /* Without HRD the payload is pic_struct (4), source_scan_type (2),
+     * duplicate_flag (0) and the payload alignment bit (1) */
+    /* TODO: Use gst_h265_bit_writer_sei() once it supports picture timing SEI */
+    guint8 timing_sei[] = {
+      0x00, 0x00, 0x00, 0x01, 0x4e, 0x01,
+      GST_H265_SEI_PIC_TIMING, 0x01,
+      (guint8) ((pic_struct << 4) | (source_scan_type << 2) | 1), 0x80
+    };
+
+    auto buf = gst_buffer_new_memdup (timing_sei, sizeof (timing_sei));
+    if (frame->output_buffer)
+      frame->output_buffer = gst_buffer_append (frame->output_buffer, buf);
+    else
+      frame->output_buffer = buf;
   }
 
   if (priv->cc_insert != GST_D3D12_ENCODER_SEI_DISABLED) {
@@ -2546,42 +2674,42 @@ gst_d3d12_h265_enc_register (GstPlugin * plugin, GstD3D12Device * device,
   static const D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC config_set[]
       = {
     {
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+          CODEC_SUPPORT_FLAG (HEVC, NONE),
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_64x64,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32,
         4, 4},
     {
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+          CODEC_SUPPORT_FLAG (HEVC, NONE),
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_64x64,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32,
         3, 3},
     {
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+          CODEC_SUPPORT_FLAG (HEVC, NONE),
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_32x32,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32,
         3, 3},
     {
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+          CODEC_SUPPORT_FLAG (HEVC, NONE),
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_32x32,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32,
         2, 2},
     {
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+          CODEC_SUPPORT_FLAG (HEVC, NONE),
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_32x32,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32,
         1, 1},
     {
-          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+          CODEC_SUPPORT_FLAG (HEVC, NONE),
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_32x32,
           D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
@@ -2853,8 +2981,7 @@ gst_d3d12_h265_enc_register (GstPlugin * plugin, GstD3D12Device * device,
     format_str += "NV12, ";
   else
     format_str += " { NV12, P010_10LE }, ";
-  std::string sink_caps_str = "video/x-raw, " + format_str +
-      resolution_str + ", interlace-mode = (string) progressive";
+  std::string sink_caps_str = "video/x-raw, " + format_str + resolution_str;
 
   std::string src_caps_str = "video/x-h265, " + resolution_str +
       ", stream-format = (string) byte-stream, alignment = (string) au, ";

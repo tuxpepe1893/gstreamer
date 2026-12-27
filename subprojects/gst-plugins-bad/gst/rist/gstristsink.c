@@ -399,7 +399,7 @@ gst_rist_sink_add_bond (GstRistSink * sink)
 }
 
 static GstCaps *
-gst_rist_sink_request_pt_map (GstRistSrc * sink, guint session_id, guint pt,
+gst_rist_sink_request_pt_map (GstRistSink * sink, guint session_id, guint pt,
     GstElement * rtpbin)
 {
   const GstRTPPayloadInfo *pt_info;
@@ -899,6 +899,7 @@ gst_rist_sink_start (GstRistSink * sink)
   rtpext_sinkpad = gst_element_get_static_pad (sink->rtpext, "sink");
   gst_ghost_pad_set_target (GST_GHOST_PAD (rtxbin_gpad), rtpext_sinkpad);
   gst_object_unref (rtpext_sinkpad);
+  gst_object_unref (rtxbin_gpad);
 
   gst_bin_add (GST_BIN (sink->rtxbin), sink->dispatcher);
   gst_element_link (sink->rtpext, sink->dispatcher);

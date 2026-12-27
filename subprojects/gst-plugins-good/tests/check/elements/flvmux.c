@@ -505,9 +505,7 @@ GST_START_TEST (test_video_caps_late)
               speex_hdr1, sizeof (speex_hdr1), 0, sizeof (speex_hdr1), NULL,
               NULL)));
 
-  /* Wait a little and make sure no clock was scheduled as this shouldn't happen
-   * before the caps are set */
-  g_usleep (40 * 1000);
+  /* The video pad has no valid caps yet, so no clock should be scheduled. */
   tclock = gst_harness_get_testclock (mux);
   fail_unless (gst_test_clock_get_next_entry_time (tclock) ==
       GST_CLOCK_TIME_NONE);
@@ -516,21 +514,13 @@ GST_START_TEST (test_video_caps_late)
       "video/x-h264, stream-format=(string)avc, alignment=(string)au, "
       "codec_data=(buffer)0142c00cffe1000b6742c00c95a7201e1108d401000468ce3c80");
 
-  gst_harness_crank_single_clock_wait (mux);
-
   fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (a_src,
-          gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY,
-              speex_buf, sizeof (speex_buf), 0, sizeof (speex_buf), NULL,
-              NULL)));
+          create_buffer (speex_buf, sizeof (speex_buf), 0, 0)));
 
   fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (v_src,
-          gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY,
-              h264_buf, sizeof (h264_buf), 0, sizeof (h264_buf), NULL, NULL)));
+          create_buffer (h264_buf, sizeof (h264_buf), 0, 0)));
 
   gst_harness_crank_single_clock_wait (mux);
-  gst_harness_crank_single_clock_wait (mux);
-  gst_harness_crank_single_clock_wait (mux);
-
 
   /* push from flvmux to demux */
   fail_unless_equals_int (GST_FLOW_OK, gst_harness_sink_push_many (mux, 7));
@@ -1729,6 +1719,57 @@ GST_START_TEST (test_eflv_reject_pad_0)
 
 GST_END_TEST;
 
+GST_START_TEST (test_header_flags_uncapped_video_pad)
+{
+  GstHarness *h, *audio, *video;
+  GstBuffer *buf;
+  GstMapInfo map = GST_MAP_INFO_INIT;
+  GstCaps *caps;
+  GstFlowReturn ret;
+
+  h = gst_harness_new_with_padnames ("flvmux", NULL, "src");
+
+  audio = gst_harness_new_with_element (h->element, "audio", NULL);
+  video = gst_harness_new_with_element (h->element, "video", NULL);
+
+  g_object_set (h->element, "streamable", TRUE, NULL);
+
+  caps = gst_caps_new_simple ("audio/x-speex",
+      "rate", G_TYPE_INT, 16000, "channels", G_TYPE_INT, 1, NULL);
+  gst_harness_set_src_caps (audio, caps);
+
+  /*
+   * The video pad is present but never receives caps; mark it EOS so
+   * the aggregator can proceed with the audio pad alone. Its codec stays
+   * G_MAXUINT, which must not affect the audio flag in the FLV header.
+   */
+  gst_harness_push_event (video, gst_event_new_eos ());
+
+  ret = gst_harness_push (audio,
+      create_buffer (speex_buf, sizeof (speex_buf), 0, 20 * GST_MSECOND));
+  fail_unless_equals_int (GST_FLOW_OK, ret);
+
+  /* First buffer is the FLV header */
+  buf = gst_harness_pull (h);
+  fail_unless (buf != NULL);
+
+  gst_buffer_map (buf, &map, GST_MAP_READ);
+
+  fail_unless_equals_int ('F', map.data[0]);
+  fail_unless_equals_int ('L', map.data[1]);
+  fail_unless_equals_int ('V', map.data[2]);
+  fail_unless_equals_int (0x04, map.data[4]);   /* audio only */
+
+  gst_buffer_unmap (buf, &map);
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (audio);
+  gst_harness_teardown (video);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 flvmux_suite (void)
 {
@@ -1763,6 +1804,7 @@ flvmux_suite (void)
   tcase_add_test (tc_chain,
       test_default_track_eflv_multitrack_single_audio_single_video);
   tcase_add_test (tc_chain, test_eflv_reject_pad_0);
+  tcase_add_test (tc_chain, test_header_flags_uncapped_video_pad);
 
   return s;
 }

@@ -430,14 +430,15 @@ static void gst_vtdec_session_output_callback (void
     *decompression_output_ref_con, void *source_frame_ref_con, OSStatus status,
     VTDecodeInfoFlags info_flags, CVImageBufferRef image_buffer, CMTime pts,
     CMTime duration);
-static gboolean compute_h264_decode_picture_buffer_size (GstVtdec * vtdec,
+static gboolean compute_h264_reorder_queue_size (GstVtdec * vtdec,
     GstBuffer * codec_data, int *length);
-static gboolean compute_hevc_decode_picture_buffer_size (GstVtdec * vtdec,
+static gboolean compute_hevc_reorder_queue_size (GstVtdec * vtdec,
     GstBuffer * codec_data, int *length);
 static gboolean gst_vtdec_hevc_codec_data_has_alpha (GstVtdec * vtdec,
     GstBuffer * codec_data);
-static gboolean gst_vtdec_compute_dpb_size (GstVtdec * vtdec,
-    CMVideoCodecType cm_format, GstBuffer * codec_data);
+static gboolean gst_vtdec_compute_reorder_queue_size (GstVtdec * vtdec,
+    CMVideoCodecType cm_format, GstBuffer * codec_data,
+    int *reorder_queue_size);
 static gboolean gst_vtdec_check_vp9_support (GstVtdec * vtdec);
 static gboolean gst_vtdec_build_vp9_vpcc_from_caps (GstVtdec * vtdec,
     GstCaps * caps);
@@ -450,6 +451,8 @@ static gboolean gst_vtdec_av1_config_record_has_seq_hdr_obu
 static void gst_vtdec_set_latency (GstVtdec * vtdec);
 static void gst_vtdec_set_context (GstElement * element, GstContext * context);
 static GstCaps *gst_vtdec_getcaps (GstVideoDecoder * decoder, GstCaps * filter);
+static gboolean gst_vtdec_sink_query (GstVideoDecoder * decoder,
+    GstQuery * query);
 
 #define VTDEC_CM_FORMAT_NONE ((CMVideoCodecType) 0)
 
@@ -464,19 +467,20 @@ static GstCaps *gst_vtdec_getcaps (GstVideoDecoder * decoder, GstCaps * filter);
     "width=(int)[64, MAX], height=(int)[64, MAX]"
 #define VTDEC_MPEG2_SINK_CAPS \
     "video/mpeg, mpegversion=2, systemstream=false, parsed=true"
-#define VTDEC_JPEG_SINK_CAPS "image/jpeg"
+#define VTDEC_JPEG_SINK_CAPS "image/jpeg, sof-marker=(int){ 0, 1, 2 }"
+#define VTDEC_JPEG_HW_SINK_CAPS "image/jpeg, sof-marker=(int)0"
 #define VTDEC_PRORES_SINK_CAPS \
     "video/x-prores, variant = { (string)standard, (string)hq, (string)lt," \
     " (string)proxy, (string)4444, (string)4444xq }"
 #define VTDEC_VP9_SINK_CAPS \
     "video/x-vp9, profile=(string){ 0, 2 }, " \
     " width=(int)[64, MAX], height=(int)[64, MAX]"
-#define VTDEC_LEGACY_SINK_CAPS \
+#define VTDEC_LEGACY_SINK_CAPS(jpeg_caps) \
     VTDEC_H264_SINK_CAPS ";" \
     VTDEC_H265_SINK_CAPS ";" \
     VTDEC_AV1_SINK_CAPS ";" \
     VTDEC_MPEG2_SINK_CAPS ";" \
-    VTDEC_JPEG_SINK_CAPS ";" \
+    jpeg_caps ";" \
     VTDEC_PRORES_SINK_CAPS ";" \
     VTDEC_VP9_SINK_CAPS
 
@@ -491,9 +495,12 @@ VTDEC_SINK_TEMPLATE (h265, VTDEC_H265_SINK_CAPS);
 VTDEC_SINK_TEMPLATE (av1, VTDEC_AV1_SINK_CAPS);
 VTDEC_SINK_TEMPLATE (mpeg2, VTDEC_MPEG2_SINK_CAPS);
 VTDEC_SINK_TEMPLATE (jpeg, VTDEC_JPEG_SINK_CAPS);
+VTDEC_SINK_TEMPLATE (jpeg_hw, VTDEC_JPEG_HW_SINK_CAPS);
 VTDEC_SINK_TEMPLATE (prores, VTDEC_PRORES_SINK_CAPS);
 VTDEC_SINK_TEMPLATE (vp9, VTDEC_VP9_SINK_CAPS);
-VTDEC_SINK_TEMPLATE (legacy, VTDEC_LEGACY_SINK_CAPS);
+VTDEC_SINK_TEMPLATE (legacy, VTDEC_LEGACY_SINK_CAPS (VTDEC_JPEG_SINK_CAPS));
+VTDEC_SINK_TEMPLATE (legacy_hw,
+    VTDEC_LEGACY_SINK_CAPS (VTDEC_JPEG_HW_SINK_CAPS));
 
 static SupplementalSupport gst_vtdec_codec_support = NoneSupported;
 
@@ -556,6 +563,13 @@ gst_vtdec_configure_inherited_subclass (GstVtdecClass * klass,
 {
   GstElementClass *element_class = GST_ELEMENT_CLASS (klass);
 
+  if (cm_format == kCMVideoCodecType_JPEG)
+    gst_element_class_add_static_pad_template (element_class,
+        &gst_vtdec_jpeg_hw_sink_template);
+  else if (cm_format == VTDEC_CM_FORMAT_NONE)
+    gst_element_class_add_static_pad_template (element_class,
+        &gst_vtdec_legacy_hw_sink_template);
+
   gst_element_class_set_static_metadata (element_class, longname,
       "Codec/Decoder/Video/Hardware", "Apple VideoToolbox Decoder",
       "Ole André Vadla Ravnås <oleavr@soundrop.com>; "
@@ -599,6 +613,7 @@ gst_vtdec_class_init (GstVtdecClass * klass)
   video_decoder_class->handle_frame =
       GST_DEBUG_FUNCPTR (gst_vtdec_handle_frame);
   video_decoder_class->sink_event = GST_DEBUG_FUNCPTR (gst_vtdec_sink_event);
+  video_decoder_class->sink_query = GST_DEBUG_FUNCPTR (gst_vtdec_sink_query);
   video_decoder_class->getcaps = GST_DEBUG_FUNCPTR (gst_vtdec_getcaps);
 }
 
@@ -608,6 +623,7 @@ gst_vtdec_init (GstVtdec * vtdec)
   g_mutex_init (&vtdec->queue_mutex);
   g_cond_init (&vtdec->queue_cond);
   vtdec->cm_format = GST_VTDEC_GET_CLASS (vtdec)->cm_format;
+  GST_PAD_SET_ACCEPT_INTERSECT (GST_VIDEO_DECODER_SINK_PAD (vtdec));
 }
 
 void
@@ -722,8 +738,9 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
   GstVideoDecoder *decoder = GST_VIDEO_DECODER (vtdec);
 
   g_mutex_lock (&vtdec->queue_mutex);
-  while (gst_vec_deque_get_length (vtdec->reorder_queue) <= vtdec->dbp_size
-      && !vtdec->pause_task && !vtdec->is_flushing && !vtdec->is_draining) {
+  while (gst_vec_deque_get_length (vtdec->reorder_queue) <=
+      vtdec->reorder_queue_size && !vtdec->pause_task && !vtdec->is_flushing
+      && !vtdec->is_draining) {
     g_cond_wait (&vtdec->queue_cond, &vtdec->queue_mutex);
   }
 
@@ -741,14 +758,15 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
   /* push a buffer if there are enough frames to guarantee
    * that we push in PTS order, or if we're draining/flushing */
   while ((gst_vec_deque_get_length (vtdec->reorder_queue) >
-          vtdec->dbp_size) || vtdec->is_flushing || vtdec->is_draining) {
+          vtdec->reorder_queue_size) || vtdec->is_flushing
+      || vtdec->is_draining) {
     gboolean is_flushing = vtdec->is_flushing;
 
     frame = gst_vec_deque_pop_head (vtdec->reorder_queue);
     g_cond_signal (&vtdec->queue_cond);
     g_mutex_unlock (&vtdec->queue_mutex);
 
-    /* we need to check this in case dpb_size=0 (jpeg for
+    /* we need to check this in case reorder_queue_size=0 (jpeg for
      * example) or we're draining/flushing */
     if (frame) {
       if (frame->flags & VTDEC_FRAME_FLAG_ERROR) {
@@ -1052,22 +1070,25 @@ gst_vtdec_negotiate (GstVideoDecoder * decoder)
   }
   gst_caps_unref (caps);
 
-  if (!prevcaps || !gst_caps_is_equal (prevcaps, output_state->caps)) {
-    gboolean renegotiating = vtdec->session != NULL;
+  if (!vtdec->session || !prevcaps ||
+      !gst_caps_is_equal (prevcaps, output_state->caps)) {
+    /* A backend change may already have invalidated the previous session. */
+    gboolean renegotiating = prevcaps != NULL;
 
     GST_INFO_OBJECT (vtdec,
         "negotiated output format %" GST_PTR_FORMAT " previous %"
         GST_PTR_FORMAT, output_state->caps, prevcaps);
 
-    /* Only recreate session if something other than framerate changed */
-    if (gst_vtdec_needs_new_session (prevcaps, output_state->caps)) {
+    /* Recreate a missing session or if something other than framerate changed. */
+    if (!vtdec->session ||
+        gst_vtdec_needs_new_session (prevcaps, output_state->caps)) {
       if (vtdec->session)
         gst_vtdec_invalidate_session (vtdec);
 
       err = gst_vtdec_create_session (vtdec, format, TRUE);
 
       if (err == noErr) {
-        GST_INFO_OBJECT (vtdec, "using hardware decoder");
+        GST_INFO_OBJECT (vtdec, "created decoder session");
       } else if (err == kVTVideoDecoderNotAvailableNowErr && renegotiating) {
         GST_WARNING_OBJECT (vtdec, "hw decoder not available anymore");
         err = gst_vtdec_create_session (vtdec, format, FALSE);
@@ -1288,6 +1309,9 @@ static gboolean
 gst_vtdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
 {
   gboolean negotiate_now = TRUE;
+  gboolean jpeg_software = FALSE;
+  gboolean ret;
+  int reorder_queue_size = 0;
   GstStructure *structure;
   CMVideoCodecType cm_format = VTDEC_CM_FORMAT_NONE;
   CMFormatDescriptionRef format_description = NULL;
@@ -1349,6 +1373,22 @@ gst_vtdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
     return FALSE;
   }
 
+  if (cm_format == kCMVideoCodecType_JPEG) {
+    gint sof = 0;
+
+    /* Hardware JPEG decoding has been observed to reject SOF 1/2 even though
+     * session creation succeeds. VideoToolbox has no public per-SOF
+     * capability query, and the asynchronous decode error does not trigger a
+     * software retry here. Select software up front for non-baseline JPEG.
+     * When upstream omits sof-marker, retain the existing hardware preference. */
+    gst_structure_get_int (structure, "sof-marker", &sof);
+    if (sof < 0 || sof > 2 || (klass->require_hardware && sof != 0)) {
+      GST_ERROR_OBJECT (vtdec, "Unsupported JPEG SOF %d", sof);
+      return FALSE;
+    }
+    jpeg_software = sof != 0;
+  }
+
   if ((cm_format == kCMVideoCodecType_H264
           || cm_format == kCMVideoCodecType_HEVC
           || cm_format == kCMVideoCodecType_HEVCWithAlpha)
@@ -1375,18 +1415,22 @@ gst_vtdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
       "recognized %s as VideoToolbox codec %" GST_FOURCC_FORMAT, caps_name,
       GST_FOURCC_ARGS (GUINT32_FROM_BE (cm_format)));
 
+  /* Backend selection can change without changing the output caps. */
+  if (vtdec->session && vtdec->jpeg_software != jpeg_software) {
+    gst_vtdec_drain_decoder (decoder, FALSE);
+    gst_vtdec_invalidate_session (vtdec);
+  }
+  vtdec->jpeg_software = jpeg_software;
   vtdec->cm_format = cm_format;
 
   gst_video_info_from_caps (&vtdec->video_info, state->caps);
 
   if (negotiate_now &&
-      !gst_vtdec_compute_dpb_size (vtdec, cm_format, state->codec_data)) {
-    GST_INFO_OBJECT (vtdec, "Failed to compute DPB size");
+      !gst_vtdec_compute_reorder_queue_size (vtdec, cm_format,
+          state->codec_data, &reorder_queue_size)) {
+    GST_INFO_OBJECT (vtdec, "Failed to compute reorder queue size");
     return FALSE;
   }
-
-  if (negotiate_now)
-    gst_vtdec_set_latency (vtdec);
 
   if (state->codec_data) {
     format_description = create_format_description_from_codec_data (vtdec,
@@ -1405,7 +1449,17 @@ gst_vtdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
 
   g_atomic_int_set (&vtdec->require_reset, FALSE);
 
-  return negotiate_now ? gst_vtdec_negotiate (decoder) : TRUE;
+  if (!negotiate_now)
+    return TRUE;
+
+  ret = gst_vtdec_negotiate (decoder);
+
+  g_mutex_lock (&vtdec->queue_mutex);
+  vtdec->reorder_queue_size = reorder_queue_size;
+  g_mutex_unlock (&vtdec->queue_mutex);
+  gst_vtdec_set_latency (vtdec);
+
+  return ret;
 }
 
 static gboolean
@@ -1513,7 +1567,7 @@ gst_vtdec_reset_session (GstVtdec * vtdec)
 
   status = gst_vtdec_create_session (vtdec, format, TRUE);
   if (status == noErr) {
-    GST_INFO_OBJECT (vtdec, "reset session using hardware decoder");
+    GST_INFO_OBJECT (vtdec, "reset decoder session");
   } else if (status == kVTVideoDecoderNotAvailableNowErr) {
     GST_WARNING_OBJECT (vtdec, "hw decoder not available after reset");
     status = gst_vtdec_create_session (vtdec, format, FALSE);
@@ -1563,6 +1617,9 @@ gst_vtdec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   /* Check if we need to extract AV1 sequence header for delayed initialization */
   if (vtdec->av1_needs_sequence_header && vtdec->session == NULL) {
     if (gst_vtdec_handle_av1_sequence_header (vtdec, frame)) {
+      int reorder_queue_size = 0;
+      gboolean negotiated;
+
       GST_INFO_OBJECT (vtdec,
           "Successfully initialized AV1 decoder with sequence header");
       vtdec->av1_needs_sequence_header = FALSE;
@@ -1582,18 +1639,24 @@ gst_vtdec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
         goto drop;
       }
 
-      /* Compute DPB size and set latency for AV1 */
-      if (!gst_vtdec_compute_dpb_size (vtdec, vtdec->cm_format,
-              vtdec->input_state->codec_data)) {
-        GST_ERROR_OBJECT (vtdec, "Failed to compute DPB size for AV1");
+      /* Compute reorder queue size for AV1 */
+      if (!gst_vtdec_compute_reorder_queue_size (vtdec, vtdec->cm_format,
+              vtdec->input_state->codec_data, &reorder_queue_size)) {
+        GST_ERROR_OBJECT (vtdec,
+            "Failed to compute reorder queue size for AV1");
         ret = GST_FLOW_NOT_NEGOTIATED;
         goto drop;
       }
 
+      /* Now negotiate with the complete format description */
+      negotiated = gst_vtdec_negotiate (decoder);
+
+      g_mutex_lock (&vtdec->queue_mutex);
+      vtdec->reorder_queue_size = reorder_queue_size;
+      g_mutex_unlock (&vtdec->queue_mutex);
       gst_vtdec_set_latency (vtdec);
 
-      /* Now negotiate with the complete format description */
-      if (!gst_vtdec_negotiate (decoder)) {
+      if (!negotiated) {
         GST_ERROR_OBJECT (vtdec,
             "Failed to negotiate after AV1 sequence header");
         ret = GST_FLOW_NOT_NEGOTIATED;
@@ -1657,7 +1720,7 @@ gst_vtdec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   GST_VIDEO_DECODER_STREAM_UNLOCK (vtdec);
   g_mutex_lock (&vtdec->queue_mutex);
   while ((gst_vec_deque_get_length (vtdec->reorder_queue) >
-          vtdec->dbp_size * 2 + 1 || vtdec->is_draining)
+          vtdec->reorder_queue_size * 2 + 1 || vtdec->is_draining)
       && !vtdec->is_flushing) {
     g_cond_wait (&vtdec->queue_cond, &vtdec->queue_mutex);
   }
@@ -1761,6 +1824,10 @@ gst_vtdec_create_session (GstVtdec * vtdec, GstVideoFormat format,
   if (vtdec->cm_format == kCMVideoCodecType_JPEG &&
       format == GST_VIDEO_FORMAT_NV12)
     cv_format = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+
+  enable_hardware = enable_hardware && !vtdec->jpeg_software;
+  GST_INFO_OBJECT (vtdec, "creating session with hardware decoding %s",
+      enable_hardware ? "enabled" : "disabled");
 
   videoDecoderSpecification =
       CFDictionaryCreateMutable (NULL, 0, &kCFTypeDictionaryKeyCallBacks,
@@ -2272,7 +2339,7 @@ gst_vtdec_drain_decoder (GstVideoDecoder * decoder, gboolean flush)
 }
 
 static int
-get_dpb_max_mb_s_from_level (GstVtdec * vtdec, int level)
+get_dpb_max_mb_s_from_level (int level)
 {
   switch (level) {
     case 10:
@@ -2308,33 +2375,33 @@ get_dpb_max_mb_s_from_level (GstVtdec * vtdec, int level)
     case 62:
       return 696320;
     default:
-      GST_ERROR_OBJECT (vtdec, "unknown level %d", level);
       return -1;
   }
 }
 
 static gboolean
-gst_vtdec_compute_dpb_size (GstVtdec * vtdec,
-    CMVideoCodecType cm_format, GstBuffer * codec_data)
+gst_vtdec_compute_reorder_queue_size (GstVtdec * vtdec,
+    CMVideoCodecType cm_format, GstBuffer * codec_data, int *reorder_queue_size)
 {
   if (cm_format == kCMVideoCodecType_H264) {
-    if (!compute_h264_decode_picture_buffer_size (vtdec, codec_data,
-            &vtdec->dbp_size)) {
+    if (!compute_h264_reorder_queue_size (vtdec, codec_data,
+            reorder_queue_size)) {
       return FALSE;
     }
   } else if (cm_format == kCMVideoCodecType_HEVC
       || cm_format == kCMVideoCodecType_HEVCWithAlpha) {
-    if (!compute_hevc_decode_picture_buffer_size (vtdec, codec_data,
-            &vtdec->dbp_size)) {
+    if (!compute_hevc_reorder_queue_size (vtdec, codec_data,
+            reorder_queue_size)) {
       return FALSE;
     }
   } else if (cm_format == kCMVideoCodecType_AV1) {
-    vtdec->dbp_size = GST_AV1_NUM_REF_FRAMES;
+    *reorder_queue_size = GST_AV1_NUM_REF_FRAMES;
   } else {
-    vtdec->dbp_size = 0;
+    *reorder_queue_size = 0;
   }
 
-  GST_DEBUG_OBJECT (vtdec, "Calculated DPB size: %d", vtdec->dbp_size);
+  GST_DEBUG_OBJECT (vtdec, "Calculated reorder queue size: %d",
+      *reorder_queue_size);
   return TRUE;
 }
 
@@ -2342,12 +2409,19 @@ static gboolean
 parse_h264_decoder_config_record (GstVtdec * vtdec, GstBuffer * codec_data,
     GstH264DecoderConfigRecord ** config)
 {
-  GstH264NalParser *parser = gst_h264_nal_parser_new ();
+  GstH264NalParser *parser;
   GstMapInfo map;
   gboolean ret = TRUE;
 
-  gst_buffer_map (codec_data, &map, GST_MAP_READ);
+  if (!codec_data || !gst_buffer_map (codec_data, &map, GST_MAP_READ))
+    return FALSE;
 
+  if (map.size == 0) {
+    gst_buffer_unmap (codec_data, &map);
+    return FALSE;
+  }
+
+  parser = gst_h264_nal_parser_new ();
   if (gst_h264_parser_parse_decoder_config_record (parser, map.data, map.size,
           config) != GST_H264_PARSER_OK) {
     GST_WARNING_OBJECT (vtdec, "Failed to parse codec-data");
@@ -2360,11 +2434,12 @@ parse_h264_decoder_config_record (GstVtdec * vtdec, GstBuffer * codec_data,
 }
 
 static gboolean
-get_h264_dpb_size_from_sps (GstVtdec * vtdec, GstH264NalUnit * nalu,
-    gint * dpb_size)
+get_h264_reorder_queue_size_from_sps (GstVtdec * vtdec, GstH264NalUnit * nalu,
+    gint * reorder_queue_size)
 {
   GstH264ParserResult result;
   GstH264SPS sps;
+  gboolean has_bitstream_restriction;
   gint width_mb, height_mb;
   gint max_dpb_frames, max_dpb_size, max_dpb_mbs;
 
@@ -2374,23 +2449,24 @@ get_h264_dpb_size_from_sps (GstVtdec * vtdec, GstH264NalUnit * nalu,
     return FALSE;
   }
 
-  max_dpb_mbs = get_dpb_max_mb_s_from_level (vtdec, sps.level_idc);
+  max_dpb_mbs = get_dpb_max_mb_s_from_level (sps.level_idc);
   if (max_dpb_mbs == -1) {
-    GST_ELEMENT_ERROR (vtdec, STREAM, DECODE, (NULL),
-        ("invalid level found in SPS, could not compute max_dpb_mbs"));
-    gst_h264_sps_clear (&sps);
-    return FALSE;
+    GST_WARNING_OBJECT (vtdec,
+        "Unknown level %d in SPS, falling back to max queue size",
+        sps.level_idc);
+    max_dpb_frames = GST_VTDEC_REORDER_QUEUE_MAX_SIZE;
+  } else {
+    /* This formula is specified in sections A.3.1.h and A.3.2.f of the 2009
+     * edition of the standard */
+    width_mb = sps.width / 16;
+    height_mb = sps.height / 16;
+    max_dpb_frames = MIN (max_dpb_mbs / (width_mb * height_mb),
+        GST_VTDEC_REORDER_QUEUE_MAX_SIZE);
   }
 
-  /* This formula is specified in sections A.3.1.h and A.3.2.f of the 2009
-   * edition of the standard */
-  width_mb = sps.width / 16;
-  height_mb = sps.height / 16;
-  max_dpb_frames = MIN (max_dpb_mbs / (width_mb * height_mb),
-      GST_VTDEC_DPB_MAX_SIZE);
-
-  if (sps.vui_parameters_present_flag
-      && sps.vui_parameters.bitstream_restriction_flag)
+  has_bitstream_restriction = sps.vui_parameters_present_flag
+      && sps.vui_parameters.bitstream_restriction_flag;
+  if (has_bitstream_restriction)
     max_dpb_frames = MAX (1, sps.vui_parameters.max_dec_frame_buffering);
 
   /* Some non-conforming H264 streams may request a number of frames
@@ -2398,20 +2474,46 @@ get_h264_dpb_size_from_sps (GstVtdec * vtdec, GstH264NalUnit * nalu,
    * See https://chromium-review.googlesource.com/c/chromium/src/+/760276/
    */
   max_dpb_size = MAX (max_dpb_frames, sps.num_ref_frames);
-  if (max_dpb_size > GST_VTDEC_DPB_MAX_SIZE) {
+  if (max_dpb_size > GST_VTDEC_REORDER_QUEUE_MAX_SIZE) {
     GST_WARNING_OBJECT (vtdec, "Too large calculated DPB size %d",
         max_dpb_size);
-    max_dpb_size = GST_VTDEC_DPB_MAX_SIZE;
+    max_dpb_size = GST_VTDEC_REORDER_QUEUE_MAX_SIZE;
   }
 
-  *dpb_size = max_dpb_size;
+  *reorder_queue_size = max_dpb_size;
+  if (sps.pic_order_cnt_type == 2) {
+    *reorder_queue_size = 0;
+  } else if (has_bitstream_restriction) {
+    if (sps.vui_parameters.num_reorder_frames > (guint) max_dpb_size) {
+      GST_WARNING_OBJECT (vtdec,
+          "num_reorder_frames (%u) is larger than DPB size (%d), clamping",
+          sps.vui_parameters.num_reorder_frames, max_dpb_size);
+      *reorder_queue_size = max_dpb_size;
+    } else {
+      *reorder_queue_size = sps.vui_parameters.num_reorder_frames;
+    }
+  } else if (sps.constraint_set3_flag) {
+    /* H.264 E.2.1: intra-only profiles imply num_reorder_frames == 0 */
+    switch (sps.profile_idc) {
+      case 44:
+      case 86:
+      case 100:
+      case 110:
+      case 122:
+      case 244:
+        *reorder_queue_size = 0;
+        break;
+      default:
+        break;
+    }
+  }
 
   gst_h264_sps_clear (&sps);
   return TRUE;
 }
 
 static gboolean
-compute_h264_decode_picture_buffer_size (GstVtdec * vtdec,
+compute_h264_reorder_queue_size (GstVtdec * vtdec,
     GstBuffer * codec_data, gint * length)
 {
   GstH264DecoderConfigRecord *config = NULL;
@@ -2444,8 +2546,8 @@ compute_h264_decode_picture_buffer_size (GstVtdec * vtdec,
     if (nalu->type != GST_H264_NAL_SPS)
       continue;
 
-    if (!get_h264_dpb_size_from_sps (vtdec, nalu, &new_length))
-      GST_WARNING_OBJECT (vtdec, "Failed to get DPB size from SPS");
+    if (!get_h264_reorder_queue_size_from_sps (vtdec, nalu, &new_length))
+      GST_WARNING_OBJECT (vtdec, "Failed to get reorder queue size from SPS");
     else
       *length = MAX (*length, new_length);
   }
@@ -2456,30 +2558,108 @@ out:
 }
 
 static gboolean
-compute_hevc_decode_picture_buffer_size (GstVtdec * vtdec,
-    GstBuffer * codec_data, int *length)
+parse_h265_decoder_config_record (GstVtdec * vtdec, GstH265Parser * parser,
+    GstBuffer * codec_data, GstH265DecoderConfigRecord ** config)
 {
-  /* This value should be level dependent (table A.8)
-   * but let's assume the maximum possible one for simplicity. */
-  const gint max_luma_ps = 35651584;
-  const gint max_dpb_pic_buf = 6;
-  gint max_dbp_size, pic_size_samples_y;
+  GstMapInfo map;
+  gboolean ret = TRUE;
 
-  if (vtdec->video_info.width == 0 || vtdec->video_info.height == 0)
+  if (!codec_data || !gst_buffer_map (codec_data, &map, GST_MAP_READ))
     return FALSE;
 
-  /* A.4.2 */
-  pic_size_samples_y = vtdec->video_info.width * vtdec->video_info.height;
-  if (pic_size_samples_y <= (max_luma_ps >> 2))
-    max_dbp_size = max_dpb_pic_buf * 4;
-  else if (pic_size_samples_y <= (max_luma_ps >> 1))
-    max_dbp_size = max_dpb_pic_buf * 2;
-  else if (pic_size_samples_y <= ((3 * max_luma_ps) >> 2))
-    max_dbp_size = (max_dpb_pic_buf * 4) / 3;
-  else
-    max_dbp_size = max_dpb_pic_buf;
+  if (map.size == 0) {
+    gst_buffer_unmap (codec_data, &map);
+    return FALSE;
+  }
 
-  *length = MIN (max_dbp_size, 16);
+  if (gst_h265_parser_parse_decoder_config_record (parser, map.data, map.size,
+          config) != GST_H265_PARSER_OK) {
+    GST_WARNING_OBJECT (vtdec, "Failed to parse HEVC codec-data");
+    ret = FALSE;
+  }
+
+  gst_buffer_unmap (codec_data, &map);
+  return ret;
+}
+
+static gboolean
+compute_hevc_reorder_queue_size (GstVtdec * vtdec,
+    GstBuffer * codec_data, int *length)
+{
+  int reorder_queue_size = 0;
+  GstH265DecoderConfigRecord *config = NULL;
+  GstH265Parser *parser;
+  gboolean found = FALSE;
+  guint i, j;
+
+  *length = 0;
+
+  parser = gst_h265_parser_new ();
+  if (parse_h265_decoder_config_record (vtdec, parser, codec_data, &config)) {
+    for (i = 0; i < config->nalu_array->len; i++) {
+      GstH265DecoderConfigRecordNalUnitArray *array =
+          &g_array_index (config->nalu_array,
+          GstH265DecoderConfigRecordNalUnitArray, i);
+
+      if (array->nal_unit_type != GST_H265_NAL_SPS)
+        continue;
+
+      for (j = 0; j < array->nalu->len; j++) {
+        GstH265ParserResult result;
+        GstH265NalUnit *nalu;
+        GstH265SPS sps;
+
+        nalu = &g_array_index (array->nalu, GstH265NalUnit, j);
+        if (nalu->layer_id != 0)
+          continue;
+
+        result = gst_h265_parser_parse_sps (parser, nalu, &sps, TRUE);
+        if (result != GST_H265_PARSER_OK) {
+          /* Retry without VUI in case VUI parameters are malformed */
+          result = gst_h265_parser_parse_sps (parser, nalu, &sps, FALSE);
+        }
+        if (result != GST_H265_PARSER_OK) {
+          GST_WARNING_OBJECT (vtdec, "Failed to parse HEVC SPS, result %d",
+              result);
+          continue;
+        }
+
+        found = TRUE;
+        reorder_queue_size = MAX (reorder_queue_size,
+            sps.max_num_reorder_pics[sps.max_sub_layers_minus1]);
+      }
+    }
+
+    gst_h265_decoder_config_record_free (config);
+  }
+  gst_h265_parser_free (parser);
+
+  if (!found) {
+    /* This value should be level dependent (table A.8)
+     * but let's assume the maximum possible one for simplicity. */
+    const int max_luma_ps = 35651584;
+    const int max_dpb_pic_buf = 6;
+    int pic_size_samples_y;
+
+    GST_DEBUG_OBJECT (vtdec,
+        "No usable HEVC SPS in codec_data, using fallback table");
+
+    if (vtdec->video_info.width == 0 || vtdec->video_info.height == 0)
+      return FALSE;
+
+    /* A.4.2 */
+    pic_size_samples_y = vtdec->video_info.width * vtdec->video_info.height;
+    if (pic_size_samples_y <= (max_luma_ps >> 2))
+      reorder_queue_size = max_dpb_pic_buf * 4;
+    else if (pic_size_samples_y <= (max_luma_ps >> 1))
+      reorder_queue_size = max_dpb_pic_buf * 2;
+    else if (pic_size_samples_y <= ((3 * max_luma_ps) >> 2))
+      reorder_queue_size = (max_dpb_pic_buf * 4) / 3;
+    else
+      reorder_queue_size = max_dpb_pic_buf;
+  }
+
+  *length = MIN (reorder_queue_size, GST_VTDEC_REORDER_QUEUE_MAX_SIZE);
   return TRUE;
 }
 
@@ -2496,10 +2676,10 @@ gst_vtdec_set_latency (GstVtdec * vtdec)
 
   frame_duration = gst_util_uint64_scale (GST_SECOND,
       vtdec->video_info.fps_d, vtdec->video_info.fps_n);
-  latency = frame_duration * vtdec->dbp_size;
+  latency = frame_duration * vtdec->reorder_queue_size;
 
   GST_INFO_OBJECT (vtdec, "setting latency frames:%d time:%" GST_TIME_FORMAT,
-      vtdec->dbp_size, GST_TIME_ARGS (latency));
+      vtdec->reorder_queue_size, GST_TIME_ARGS (latency));
   gst_video_decoder_set_latency (GST_VIDEO_DECODER (vtdec), latency, latency);
 }
 
@@ -2556,6 +2736,26 @@ gst_vtdec_check_av1_support (GstVtdec * vtdec)
   }
 
   return av1_supported;
+}
+
+static gboolean
+gst_vtdec_sink_query (GstVideoDecoder * decoder, GstQuery * query)
+{
+  if (GST_QUERY_TYPE (query) == GST_QUERY_ACCEPT_CAPS) {
+    GstCaps *caps;
+
+    gst_query_parse_accept_caps (query, &caps);
+    if (gst_structure_has_name (gst_caps_get_structure (caps, 0), "image/jpeg")) {
+      /* Framed JPEG sources may omit sof-marker. Intersection accepts these
+       * caps while still rejecting explicitly unsupported SOF markers. Other
+       * codecs retain the parent's strict template subset check. */
+      return gst_pad_query_default (GST_VIDEO_DECODER_SINK_PAD (decoder),
+          GST_OBJECT (decoder), query);
+    }
+  }
+
+  return GST_VIDEO_DECODER_CLASS (gst_vtdec_parent_class)->sink_query (decoder,
+      query);
 }
 
 static GstCaps *

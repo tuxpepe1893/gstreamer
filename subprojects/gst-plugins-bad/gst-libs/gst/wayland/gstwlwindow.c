@@ -24,10 +24,11 @@
 #include <config.h>
 #endif
 
-#include "gstwlwindow.h"
-#include "gstwlbuffer.h"
-#include "gstwllinuxdmabuf.h"
-#include "gstwlshmallocator.h"
+#include "gstwlbuffer-private.h"
+#include "gstwldisplay-private.h"
+#include "gstwlwindow-private.h"
+#include "gstwllinuxdmabuf-private.h"
+#include "gstwlshmallocator-private.h"
 #include "gstwlvideobufferpool.h"
 
 #include <gst/allocators/allocators.h>
@@ -46,8 +47,6 @@ GST_DEBUG_CATEGORY_STATIC (GST_CAT_DEFAULT);
 typedef struct _GstWlWindowPrivate
 {
   GObject parent_instance;
-
-  GMutex *render_lock;
 
   GstWlDisplay *display;
   struct wl_surface *area_surface;
@@ -216,7 +215,9 @@ handle_xdg_surface_configure (void *data, struct xdg_surface *xdg_surface,
   g_mutex_lock (&priv->configure_mutex);
   priv->configured = TRUE;
   g_cond_signal (&priv->configure_cond);
+  g_mutex_lock (&priv->window_lock);
   gst_wl_window_update_geometry (self);
+  g_mutex_unlock (&priv->window_lock);
   g_mutex_unlock (&priv->configure_mutex);
 }
 
@@ -339,7 +340,7 @@ gst_wl_window_finalize (GObject * gobject)
 }
 
 static GstWlWindow *
-gst_wl_window_new_internal (GstWlDisplay * display, GMutex * render_lock)
+gst_wl_window_new_internal (GstWlDisplay * display)
 {
   GstWlWindow *self;
   GstWlWindowPrivate *priv;
@@ -348,9 +349,9 @@ gst_wl_window_new_internal (GstWlDisplay * display, GMutex * render_lock)
   struct wp_viewporter *viewporter;
 
   self = g_object_new (GST_TYPE_WL_WINDOW, NULL);
+  gst_object_ref_sink (self);
   priv = gst_wl_window_get_instance_private (self);
   priv->display = g_object_ref (display);
-  priv->render_lock = render_lock;
   g_cond_init (&priv->configure_cond);
   priv->force_aspect_ratio = TRUE;
 
@@ -388,11 +389,13 @@ gst_wl_window_new_internal (GstWlDisplay * display, GMutex * render_lock)
  * gst_wl_window_ensure_fullscreen_for_output:
  * @self: A #GstWlWindow
  * @fullscreen: %TRUE to set fullscreen, %FALSE to unset it
- * @output_nane: (nullable): The name of the wl_output to fullscreen to
+ * @output_name: (nullable): The name of the wl_output to fullscreen to
  *
  * Ensure the window fullscreen state matches the desired state. If a
  * output_name is provided, and this output exists, the window will be set to
- * fullscreen on that screen. Otherwise the compisitor will decide.
+ * fullscreen on that screen. Otherwise the compositor will decide.
+ *
+ * This is only valid for toplevel windows, see gst_wl_window_is_toplevel().
  *
  * Since: 1.28
  */
@@ -404,8 +407,9 @@ gst_wl_window_ensure_fullscreen_for_output (GstWlWindow * self,
   GstWlOutput *output = NULL;
   struct wl_output *wl_output = NULL;
 
-  g_return_if_fail (self);
+  g_return_if_fail (GST_IS_WL_WINDOW (self));
   priv = gst_wl_window_get_instance_private (self);
+  g_return_if_fail (priv->xdg_toplevel != NULL);
 
   if (!fullscreen) {
     xdg_toplevel_unset_fullscreen (priv->xdg_toplevel);
@@ -430,30 +434,33 @@ gst_wl_window_ensure_fullscreen_for_output (GstWlWindow * self,
 }
 
 /**
- * gst_wl_window_ensure_fullscreen:
- * @self: A #GstWlWindow
- * @fullscreen: %TRUE to set fullscreen, %FALSE to unset it
+ * gst_wl_window_new_toplevel_full:
+ * @display: A #GstWlDisplay
+ * @info: a #GstVideoInfo describing the video to render
+ * @fullscreen: %TRUE to create the window fullscreen
+ * @output_name: (nullable): The name of the output to fullscreen
+ *     to, or %NULL to let the compositor decide
  *
- * Same as gst_wl_window_ensure_fullscreen_for_output() without specifying an
- * output.
+ * Create a new top-level #GstWlWindow. The xdg-shell protocol is
+ * preferred; when it is not available, the zwp_fullscreen_shell_v1
+ * protocol is used as a fallback. For xdg-shell windows, this function
+ * waits up to 5 seconds for the compositor configure event.
+ *
+ * Returns: (transfer full) (nullable): A new #GstWlWindow, or %NULL on
+ *     error
+ *
+ * Since: 1.30
  */
-void
-gst_wl_window_ensure_fullscreen (GstWlWindow * self, gboolean fullscreen)
-{
-  gst_wl_window_ensure_fullscreen_for_output (self, fullscreen, NULL);
-}
-
 GstWlWindow *
 gst_wl_window_new_toplevel_full (GstWlDisplay * display,
-    const GstVideoInfo * info, gboolean fullscreen, const gchar * output_name,
-    GMutex * render_lock)
+    const GstVideoInfo * info, gboolean fullscreen, const gchar * output_name)
 {
   GstWlWindow *self;
   GstWlWindowPrivate *priv;
   struct xdg_wm_base *xdg_wm_base;
   struct zwp_fullscreen_shell_v1 *fullscreen_shell;
 
-  self = gst_wl_window_new_internal (display, render_lock);
+  self = gst_wl_window_new_internal (display);
   priv = gst_wl_window_get_instance_private (self);
 
   xdg_wm_base = gst_wl_display_get_xdg_wm_base (display);
@@ -546,23 +553,50 @@ error:
   return NULL;
 }
 
+/*
+ * gst_wl_window_new_toplevel:
+ * @display: A #GstWlDisplay
+ * @info: a #GstVideoInfo describing the video to render
+ * @fullscreen: %TRUE to create the window fullscreen
+ *
+ * Create a new top-level #GstWlWindow, without forcing a specific output.
+ *
+ * Returns: (transfer full) (nullable): A new #GstWlWindow, or %NULL on
+ *     error
+ *
+ * Since: 1.30
+ */
 GstWlWindow *
 gst_wl_window_new_toplevel (GstWlDisplay * display, const GstVideoInfo * info,
-    gboolean fullscreen, GMutex * render_lock)
+    gboolean fullscreen)
 {
-  return gst_wl_window_new_toplevel_full (display, info, fullscreen, NULL,
-      render_lock);
+  return gst_wl_window_new_toplevel_full (display, info, fullscreen, NULL);
 }
 
+/**
+ * gst_wl_window_new_in_surface:
+ * @display: A #GstWlDisplay
+ * @parent: (not nullable): a wl_surface to embed in
+ *
+ * Create a new #GstWlWindow whose area surface is embedded as a subsurface
+ * of @parent. Input events on the embedded surface are disabled. @parent is
+ * committed, and must outlive the returned window.
+ *
+ * Returns: (transfer full): A new #GstWlWindow
+ *
+ * Since: 1.30
+ */
 GstWlWindow *
-gst_wl_window_new_in_surface (GstWlDisplay * display,
-    struct wl_surface *parent, GMutex * render_lock)
+gst_wl_window_new_in_surface (GstWlDisplay * display, struct wl_surface *parent)
 {
   GstWlWindow *self;
   GstWlWindowPrivate *priv;
   struct wl_region *region;
 
-  self = gst_wl_window_new_internal (display, render_lock);
+  g_return_val_if_fail (GST_IS_WL_DISPLAY (display), NULL);
+  g_return_val_if_fail (parent != NULL, NULL);
+
+  self = gst_wl_window_new_internal (display);
   priv = gst_wl_window_get_instance_private (self);
 
   /* do not accept input events on the area surface when embedded */
@@ -582,6 +616,14 @@ gst_wl_window_new_in_surface (GstWlDisplay * display,
   return self;
 }
 
+/*
+ * gst_wl_window_get_display:
+ * @self: a #GstWlWindow
+ *
+ * Returns: (transfer full): The #GstWlDisplay the window belongs to
+ *
+ * Since: 1.30
+ */
 GstWlDisplay *
 gst_wl_window_get_display (GstWlWindow * self)
 {
@@ -593,6 +635,14 @@ gst_wl_window_get_display (GstWlWindow * self)
   return g_object_ref (priv->display);
 }
 
+/*
+ * gst_wl_window_get_wl_surface:
+ * @self: a #GstWlWindow
+ *
+ * Returns: (transfer none): The #wl_surface used for video rendering
+ *
+ * Since: 1.30
+ */
 struct wl_surface *
 gst_wl_window_get_wl_surface (GstWlWindow * self)
 {
@@ -604,6 +654,15 @@ gst_wl_window_get_wl_surface (GstWlWindow * self)
   return priv->video_surface_wrapper;
 }
 
+/**
+ * gst_wl_window_get_subsurface:
+ * @self: a #GstWlWindow
+ *
+ * Returns: (transfer none) (nullable): The wl_subsurface of the window
+ *     area surface, or %NULL for top-level windows
+ *
+ * Since: 1.30
+ */
 struct wl_subsurface *
 gst_wl_window_get_subsurface (GstWlWindow * self)
 {
@@ -615,6 +674,14 @@ gst_wl_window_get_subsurface (GstWlWindow * self)
   return priv->area_subsurface;
 }
 
+/**
+ * gst_wl_window_is_toplevel:
+ * @self: a #GstWlWindow
+ *
+ * Returns: %TRUE if the window is a top-level window
+ *
+ * Since: 1.30
+ */
 gboolean
 gst_wl_window_is_toplevel (GstWlWindow * self)
 {
@@ -914,7 +981,6 @@ gst_wl_window_update_pool (GstWlWindow * self, GstAllocator * allocator)
     gst_object_unref (priv->pool);
   }
   priv->pool = gst_wl_video_buffer_pool_new ();
-  gst_object_ref_sink (priv->pool);
 
   config = gst_buffer_pool_get_config (priv->pool);
   gst_buffer_pool_config_set_params (config, priv->src_caps, size, 2, 0);
@@ -1208,7 +1274,7 @@ gst_wl_window_clear_buffers (GstWlWindow * self)
  * gst_wl_window_render:
  * @self: a #GstWlWindow
  * @buffer: (nullable): the #GstBuffer to render, or %NULL to clear the surface
-*
+ *
  * Renders @buffer on the Wayland surface managed by @self. If the buffer
  * does not yet have an associated wl_buffer, one is created automatically
  * using the source info previously set with gst_wl_window_set_source_info().
@@ -1344,7 +1410,7 @@ gst_wl_window_update_borders (GstWlWindow * self)
   struct wl_buffer *wlbuf;
   struct wp_single_pixel_buffer_manager_v1 *single_pixel;
 
-  if (gst_wl_display_get_viewporter (priv->display)) {
+  if (gst_wl_display_has_viewporter (priv->display)) {
     wp_viewport_set_destination (priv->area_viewport,
         priv->render_rectangle.w, priv->render_rectangle.h);
 
@@ -1355,7 +1421,7 @@ gst_wl_window_update_borders (GstWlWindow * self)
     }
   }
 
-  if (gst_wl_display_get_viewporter (priv->display)) {
+  if (gst_wl_display_has_viewporter (priv->display)) {
     width = height = 1;
   } else {
     width = priv->render_rectangle.w;
@@ -1400,6 +1466,7 @@ gst_wl_window_update_borders (GstWlWindow * self)
   gst_buffer_unref (buf);
 }
 
+/* Must be called with window_lock held */
 static void
 gst_wl_window_update_geometry (GstWlWindow * self)
 {
@@ -1429,30 +1496,61 @@ gst_wl_window_update_geometry (GstWlWindow * self)
     wl_subsurface_set_desync (priv->video_subsurface);
 }
 
+/**
+ * gst_wl_window_set_render_rectangle:
+ * @self: a #GstWlWindow
+ * @x: x coordinate of the render rectangle
+ * @y: y coordinate of the render rectangle
+ * @w: width of the render rectangle
+ * @h: height of the render rectangle
+ *
+ * Set the rectangle in which the video is rendered on the window area
+ * surface, and update the window geometry accordingly.
+ *
+ * Since: 1.30
+ */
 void
 gst_wl_window_set_render_rectangle (GstWlWindow * self, gint x, gint y,
     gint w, gint h)
 {
   GstWlWindowPrivate *priv = gst_wl_window_get_instance_private (self);
 
-  if (priv->render_rectangle.x == x && priv->render_rectangle.y == y &&
-      priv->render_rectangle.w == w && priv->render_rectangle.h == h)
-    return;
+  g_mutex_lock (&priv->window_lock);
+  if (priv->render_rectangle.x != x || priv->render_rectangle.y != y ||
+      priv->render_rectangle.w != w || priv->render_rectangle.h != h) {
+    priv->render_rectangle.x = x;
+    priv->render_rectangle.y = y;
+    priv->render_rectangle.w = w;
+    priv->render_rectangle.h = h;
 
-  priv->render_rectangle.x = x;
-  priv->render_rectangle.y = y;
-  priv->render_rectangle.w = w;
-  priv->render_rectangle.h = h;
-
-  gst_wl_window_update_geometry (self);
+    gst_wl_window_update_geometry (self);
+  }
+  g_mutex_unlock (&priv->window_lock);
 }
 
-const GstVideoRectangle *
-gst_wl_window_get_render_rectangle (GstWlWindow * self)
+/**
+ * gst_wl_window_has_render_rectangle:
+ * @self: a #GstWlWindow
+ *
+ * Returns: %TRUE if a render rectangle with a non-zero size has been set
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_wl_window_has_render_rectangle (GstWlWindow * self)
 {
-  GstWlWindowPrivate *priv = gst_wl_window_get_instance_private (self);
+  GstWlWindowPrivate *priv;
+  gboolean ret;
 
-  return &priv->render_rectangle;
+  g_return_val_if_fail (GST_IS_WL_WINDOW (self), FALSE);
+
+  priv = gst_wl_window_get_instance_private (self);
+
+  g_mutex_lock (&priv->window_lock);
+  ret = priv->render_rectangle.w > 0 && priv->render_rectangle.h > 0;
+  g_mutex_unlock (&priv->window_lock);
+
+  return ret;
 }
 
 static enum wl_output_transform
@@ -1480,15 +1578,28 @@ output_transform_from_orientation_method (GstVideoOrientationMethod method)
   }
 }
 
+/**
+ * gst_wl_window_set_rotate_method:
+ * @self: a #GstWlWindow
+ * @rotate_method: a #GstVideoOrientationMethod
+ *
+ * Set the buffer transformation to apply to the rendered video, and
+ * update the window geometry accordingly.
+ *
+ * Since: 1.30
+ */
 void
 gst_wl_window_set_rotate_method (GstWlWindow * self,
-    GstVideoOrientationMethod method)
+    GstVideoOrientationMethod rotate_method)
 {
   GstWlWindowPrivate *priv = gst_wl_window_get_instance_private (self);
 
-  priv->buffer_transform = output_transform_from_orientation_method (method);
+  g_mutex_lock (&priv->window_lock);
+  priv->buffer_transform =
+      output_transform_from_orientation_method (rotate_method);
 
   gst_wl_window_update_geometry (self);
+  g_mutex_unlock (&priv->window_lock);
 }
 
 enum ImageDescriptionFeedback
@@ -1792,15 +1903,27 @@ gst_wl_window_set_colorimetry (GstWlWindow * self,
   GST_OBJECT_UNLOCK (self);
 }
 
+/**
+ * gst_wl_window_set_force_aspect_ratio:
+ * @self: a #GstWlWindow
+ * @force_aspect_ratio: %TRUE to preserve the video aspect ratio
+ *
+ * Set whether the video aspect ratio must be preserved when updating
+ * the window geometry.
+ *
+ * Since: 1.30
+ */
 void
 gst_wl_window_set_force_aspect_ratio (GstWlWindow * self,
     gboolean force_aspect_ratio)
 {
   GstWlWindowPrivate *priv = gst_wl_window_get_instance_private (self);
 
+  g_mutex_lock (&priv->window_lock);
   priv->force_aspect_ratio = force_aspect_ratio;
 
   gst_wl_window_update_geometry (self);
+  g_mutex_unlock (&priv->window_lock);
 }
 
 /**
@@ -1849,6 +1972,16 @@ gst_wl_window_set_source_info (GstWlWindow * self,
   priv->src_info_changed = TRUE;
 }
 
+/*
+ * gst_wl_window_register_buffer:
+ * @self: a #GstWlWindow
+ * @gstmem: the #GstMemory backing the buffer
+ * @wlbuffer: the #GstWlBuffer to register
+ *
+ * Register a #GstWlBuffer in the window buffer cache, keyed on @gstmem.
+ *
+ * Since: 1.30
+ */
 void
 gst_wl_window_register_buffer (GstWlWindow * self, gpointer gstmem,
     gpointer wlbuffer)
@@ -1874,6 +2007,19 @@ gst_wl_window_register_buffer (GstWlWindow * self, gpointer gstmem,
   g_rec_mutex_unlock (&priv->buffers_mutex);
 }
 
+/*
+ * gst_wl_window_lookup_buffer:
+ * @self: a #GstWlWindow
+ * @gstmem: the #GstMemory to look up
+ *
+ * Look up a #GstWlBuffer registered in the window buffer cache for
+ * @gstmem.
+ *
+ * Returns: (transfer full) (nullable): A referenced #GstWlBuffer, or
+ *     %NULL if none is registered for @gstmem
+ *
+ * Since: 1.30
+ */
 gpointer
 gst_wl_window_lookup_buffer (GstWlWindow * self, gpointer gstmem)
 {
@@ -1890,6 +2036,16 @@ gst_wl_window_lookup_buffer (GstWlWindow * self, gpointer gstmem)
   return wlbuffer;
 }
 
+/*
+ * gst_wl_window_unregister_buffer:
+ * @self: a #GstWlWindow
+ * @gstmem: the #GstMemory of the buffer to unregister
+ *
+ * Remove the #GstWlBuffer registered for @gstmem from the window buffer
+ * cache.
+ *
+ * Since: 1.30
+ */
 void
 gst_wl_window_unregister_buffer (GstWlWindow * self, gpointer gstmem)
 {

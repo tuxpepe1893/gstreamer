@@ -30,6 +30,8 @@
 #include <pygobject.h>
 #include <gst/gst.h>
 
+#include "gstvaluecompat.h"
+
 #include <locale.h>
 
 #define URI_HANDLER_PROTOCOLS_QUARK g_quark_from_static_string("__gst__uri_handler_protocols")
@@ -61,45 +63,52 @@ GST_DEBUG_CATEGORY_STATIC (pygst_debug);
 static PyObject *
 gi_gst_get_type (const gchar * type_name)
 {
-  PyObject *module, *dict;
+  PyObject *module, *overrides, *dict, *type;
 
   module = PyImport_ImportModule ("gi.repository.Gst");
-
-  if (module == NULL) {
-    PyErr_SetString (PyExc_KeyError,
-        "Could not get module for gi.repository.Gst");
+  if (module == NULL)
     return NULL;
-  }
 
   dict = PyModule_GetDict (module);
-  Py_DECREF (module);
+  if (dict == NULL) {
+    Py_DECREF (module);
+    return NULL;
+  }
 
   /* For some reason we need this intermediary step */
-  module = PyMapping_GetItemString (dict, "_overrides_module");
-  if (module == NULL) {
-    PyErr_SetString (PyExc_KeyError,
-        "Could not get module for _overrides_module");
+  overrides = PyMapping_GetItemString (dict, "_overrides_module");
+  Py_DECREF (module);
+  if (overrides == NULL)
+    return NULL;
+
+  dict = PyModule_GetDict (overrides);
+  if (dict == NULL) {
+    Py_DECREF (overrides);
     return NULL;
   }
 
-  dict = PyModule_GetDict (module);
-  return PyMapping_GetItemString (dict, type_name);
+  type = PyMapping_GetItemString (dict, type_name);
+  Py_DECREF (overrides);
+
+  return type;
 }
 
 static PyObject *
 gi_gst_fraction_from_value (const GValue * value)
 {
-  PyObject *fraction_type, *args, *fraction;
+  PyObject *fraction_type, *fraction;
   gint numerator, denominator;
 
   numerator = gst_value_get_fraction_numerator (value);
   denominator = gst_value_get_fraction_denominator (value);
 
   fraction_type = gi_gst_get_type ("Fraction");
+  if (fraction_type == NULL)
+    return NULL;
 
-  args = Py_BuildValue ("(ii)", numerator, denominator);
-  fraction = PyObject_Call (fraction_type, args, NULL);
-  Py_DECREF (args);
+  fraction = PyObject_CallFunction (fraction_type, "ii",
+      numerator, denominator);
+  Py_DECREF (fraction_type);
 
   return fraction;
 }
@@ -170,6 +179,41 @@ gi_gst_fraction_to_value (GValue * value, PyObject * object)
   return 0;
 }
 
+static gboolean
+gi_gst_pyobject_to_gint (PyObject * obj, gint * out)
+{
+  int overflow;
+  long long v;
+
+  v = PyLong_AsLongLongAndOverflow (obj, &overflow);
+  if (v == -1 && PyErr_Occurred ())
+    return FALSE;
+
+  if (overflow || v < G_MININT || v > G_MAXINT) {
+    PyErr_Format (PyExc_OverflowError,
+        "value is out of range for gint [%d, %d]", G_MININT, G_MAXINT);
+    return FALSE;
+  }
+
+  *out = (gint) v;
+  return TRUE;
+}
+
+static gboolean
+gi_gst_pyobject_to_gint64 (PyObject * obj, gint64 * out)
+{
+  long long v;
+
+  G_STATIC_ASSERT (sizeof (long long) == sizeof (gint64));
+
+  v = PyLong_AsLongLong (obj);
+  if (v == -1 && PyErr_Occurred ())
+    return FALSE;
+
+  *out = (gint64) v;
+  return TRUE;
+}
+
 static PyObject *
 gi_gst_int_range_from_value (const GValue * value)
 {
@@ -181,10 +225,17 @@ gi_gst_int_range_from_value (const GValue * value)
   step = gst_value_get_int_range_step (value);
 
   int_range_type = gi_gst_get_type ("IntRange");
+  if (int_range_type == NULL)
+    return NULL;
+
   range = PyObject_CallFunction ((PyObject *) & PyRange_Type, "iii",
       min, max, step);
-  int_range = PyObject_CallFunction (int_range_type, "O", range);
+  if (range == NULL) {
+    Py_DECREF (int_range_type);
+    return NULL;
+  }
 
+  int_range = PyObject_CallFunction (int_range_type, "O", range);
   Py_DECREF (int_range_type);
   Py_DECREF (range);
 
@@ -194,33 +245,62 @@ gi_gst_int_range_from_value (const GValue * value)
 static int
 gi_gst_int_range_to_value (GValue * value, PyObject * object)
 {
-  PyObject *range, *min, *max, *step;
+  PyObject *range = NULL, *min_obj = NULL, *max_obj = NULL, *step_obj = NULL;
+  gint min, max, step;
+  int ret = -1;
 
   range = PyObject_GetAttrString (object, "range");
   if (range == NULL)
-    goto fail;
+    goto done;
 
-  min = PyObject_GetAttrString (range, "start");
-  if (min == NULL)
-    goto fail;
+  min_obj = PyObject_GetAttrString (range, "start");
+  if (min_obj == NULL)
+    goto done;
 
-  max = PyObject_GetAttrString (range, "stop");
-  if (max == NULL)
-    goto fail;
+  max_obj = PyObject_GetAttrString (range, "stop");
+  if (max_obj == NULL)
+    goto done;
 
-  step = PyObject_GetAttrString (range, "step");
-  if (step == NULL)
-    goto fail;
+  step_obj = PyObject_GetAttrString (range, "step");
+  if (step_obj == NULL)
+    goto done;
 
-  gst_value_set_int_range_step (value, PyLong_AsLong (min),
-      PyLong_AsLong (max), PyLong_AsLong (step));
+  if (!gi_gst_pyobject_to_gint (min_obj, &min) ||
+      !gi_gst_pyobject_to_gint (max_obj, &max) ||
+      !gi_gst_pyobject_to_gint (step_obj, &step))
+    goto done;
 
-  return 0;
+  if (min >= max) {
+    PyErr_SetString (PyExc_ValueError, "Range start must be smaller than stop");
+    goto done;
+  }
 
-fail:
-  PyErr_SetString (PyExc_KeyError,
-      "Object is not compatible with Gst.IntRange");
-  return -1;
+  if (step <= 0) {
+    PyErr_SetString (PyExc_ValueError, "Range step must be positive");
+    goto done;
+  }
+
+  if (min % step != 0) {
+    PyErr_SetString (PyExc_ValueError,
+        "Range start must be a multiple of the step");
+    goto done;
+  }
+
+  if (max % step != 0) {
+    PyErr_SetString (PyExc_ValueError,
+        "Range stop must be a multiple of the step");
+    goto done;
+  }
+
+  gst_value_set_int_range_step (value, min, max, step);
+  ret = 0;
+
+done:
+  Py_XDECREF (step_obj);
+  Py_XDECREF (max_obj);
+  Py_XDECREF (min_obj);
+  Py_XDECREF (range);
+  return ret;
 }
 
 static PyObject *
@@ -233,11 +313,18 @@ gi_gst_int64_range_from_value (const GValue * value)
   max = gst_value_get_int64_range_max (value);
   step = gst_value_get_int64_range_step (value);
 
-  range = PyObject_CallFunction ((PyObject *) & PyRange_Type, "LLL",
-      min, max, step);
   int64_range_type = gi_gst_get_type ("Int64Range");
-  int64_range = PyObject_CallFunction (int64_range_type, "O", range);
+  if (int64_range_type == NULL)
+    return NULL;
 
+  range = PyObject_CallFunction ((PyObject *) & PyRange_Type, "LLL",
+      (long long) min, (long long) max, (long long) step);
+  if (range == NULL) {
+    Py_DECREF (int64_range_type);
+    return NULL;
+  }
+
+  int64_range = PyObject_CallFunction (int64_range_type, "O", range);
   Py_DECREF (int64_range_type);
   Py_DECREF (range);
 
@@ -247,33 +334,62 @@ gi_gst_int64_range_from_value (const GValue * value)
 static int
 gi_gst_int64_range_to_value (GValue * value, PyObject * object)
 {
-  PyObject *range, *min, *max, *step;
+  PyObject *range = NULL, *min_obj = NULL, *max_obj = NULL, *step_obj = NULL;
+  gint64 min, max, step;
+  int ret = -1;
 
   range = PyObject_GetAttrString (object, "range");
   if (range == NULL)
-    goto fail;
+    goto done;
 
-  min = PyObject_GetAttrString (range, "start");
-  if (min == NULL)
-    goto fail;
+  min_obj = PyObject_GetAttrString (range, "start");
+  if (min_obj == NULL)
+    goto done;
 
-  max = PyObject_GetAttrString (range, "stop");
-  if (max == NULL)
-    goto fail;
+  max_obj = PyObject_GetAttrString (range, "stop");
+  if (max_obj == NULL)
+    goto done;
 
-  step = PyObject_GetAttrString (range, "step");
-  if (step == NULL)
-    goto fail;
+  step_obj = PyObject_GetAttrString (range, "step");
+  if (step_obj == NULL)
+    goto done;
 
-  gst_value_set_int64_range_step (value, PyLong_AsLongLong (min),
-      PyLong_AsLongLong (max), PyLong_AsLongLong (step));
+  if (!gi_gst_pyobject_to_gint64 (min_obj, &min) ||
+      !gi_gst_pyobject_to_gint64 (max_obj, &max) ||
+      !gi_gst_pyobject_to_gint64 (step_obj, &step))
+    goto done;
 
-  return 0;
+  if (min >= max) {
+    PyErr_SetString (PyExc_ValueError, "Range start must be smaller than stop");
+    goto done;
+  }
 
-fail:
-  PyErr_SetString (PyExc_KeyError,
-      "Object is not compatible with Gst.Int64Range");
-  return -1;
+  if (step <= 0) {
+    PyErr_SetString (PyExc_ValueError, "Range step must be positive");
+    goto done;
+  }
+
+  if (min % step != 0) {
+    PyErr_SetString (PyExc_ValueError,
+        "Range start must be a multiple of the step");
+    goto done;
+  }
+
+  if (max % step != 0) {
+    PyErr_SetString (PyExc_ValueError,
+        "Range stop must be a multiple of the step");
+    goto done;
+  }
+
+  gst_value_set_int64_range_step (value, min, max, step);
+  ret = 0;
+
+done:
+  Py_XDECREF (step_obj);
+  Py_XDECREF (max_obj);
+  Py_XDECREF (min_obj);
+  Py_XDECREF (range);
+  return ret;
 }
 
 static PyObject *
@@ -286,8 +402,10 @@ gi_gst_double_range_from_value (const GValue * value)
   max = gst_value_get_double_range_max (value);
 
   double_range_type = gi_gst_get_type ("DoubleRange");
-  double_range = PyObject_CallFunction (double_range_type, "dd", min, max);
+  if (double_range_type == NULL)
+    return NULL;
 
+  double_range = PyObject_CallFunction (double_range_type, "dd", min, max);
   Py_DECREF (double_range_type);
 
   return double_range;
@@ -296,43 +414,67 @@ gi_gst_double_range_from_value (const GValue * value)
 static int
 gi_gst_double_range_to_value (GValue * value, PyObject * object)
 {
-  PyObject *min, *max;
+  PyObject *min = NULL, *max = NULL;
+  gdouble dmin, dmax;
+  int ret = -1;
 
   min = PyObject_GetAttrString (object, "start");
   if (min == NULL)
-    goto fail;
+    goto done;
 
   max = PyObject_GetAttrString (object, "stop");
   if (max == NULL)
-    goto fail;
+    goto done;
 
-  gst_value_set_double_range (value, PyFloat_AsDouble (min),
-      PyFloat_AsDouble (max));
+  dmin = PyFloat_AsDouble (min);
+  if (dmin == -1.0 && PyErr_Occurred ())
+    goto done;
 
-  return 0;
+  dmax = PyFloat_AsDouble (max);
+  if (dmax == -1.0 && PyErr_Occurred ())
+    goto done;
 
-fail:
-  PyErr_SetString (PyExc_KeyError,
-      "Object is not compatible with Gst.DoubleRange");
-  return -1;
+  if (!(dmin < dmax)) {
+    PyErr_SetString (PyExc_ValueError, "Range start must be smaller than stop");
+    goto done;
+  }
+
+  gst_value_set_double_range (value, dmin, dmax);
+  ret = 0;
+
+done:
+  Py_XDECREF (max);
+  Py_XDECREF (min);
+  return ret;
 }
 
 static PyObject *
 gi_gst_fraction_range_from_value (const GValue * value)
 {
-  PyObject *min, *max, *fraction_range_type, *fraction_range;
+  PyObject *min = NULL, *max = NULL, *fraction_range_type = NULL;
+  PyObject *fraction_range = NULL;
   const GValue *fraction;
+
+  fraction_range_type = gi_gst_get_type ("FractionRange");
+  if (fraction_range_type == NULL)
+    goto done;
 
   fraction = gst_value_get_fraction_range_min (value);
   min = gi_gst_fraction_from_value (fraction);
+  if (min == NULL)
+    goto done;
 
   fraction = gst_value_get_fraction_range_max (value);
   max = gi_gst_fraction_from_value (fraction);
+  if (max == NULL)
+    goto done;
 
-  fraction_range_type = gi_gst_get_type ("FractionRange");
-  fraction_range = PyObject_CallFunction (fraction_range_type, "NN", min, max);
+  fraction_range = PyObject_CallFunction (fraction_range_type, "OO", min, max);
 
-  Py_DECREF (fraction_range_type);
+done:
+  Py_XDECREF (max);
+  Py_XDECREF (min);
+  Py_XDECREF (fraction_range_type);
 
   return fraction_range;
 }
@@ -340,66 +482,100 @@ gi_gst_fraction_range_from_value (const GValue * value)
 static int
 gi_gst_fraction_range_to_value (GValue * value, PyObject * object)
 {
-  PyObject *min, *max;
+  PyObject *min = NULL, *max = NULL;
   GValue vmin = G_VALUE_INIT, vmax = G_VALUE_INIT;
+  int ret = -1;
 
   min = PyObject_GetAttrString (object, "start");
   if (min == NULL)
-    goto fail;
+    goto done;
 
   max = PyObject_GetAttrString (object, "stop");
   if (max == NULL)
-    goto fail;
+    goto done;
 
   g_value_init (&vmin, GST_TYPE_FRACTION);
   if (gi_gst_fraction_to_value (&vmin, min) < 0)
-    goto fail;
+    goto done;
 
   g_value_init (&vmax, GST_TYPE_FRACTION);
-  if (gi_gst_fraction_to_value (&vmax, max) < 0) {
-    g_value_unset (&vmin);
-    goto fail;
+  if (gi_gst_fraction_to_value (&vmax, max) < 0)
+    goto done;
+
+  if (gst_util_fraction_compare (gst_value_get_fraction_numerator (&vmin),
+          gst_value_get_fraction_denominator (&vmin),
+          gst_value_get_fraction_numerator (&vmax),
+          gst_value_get_fraction_denominator (&vmax)) >= 0) {
+    PyErr_SetString (PyExc_ValueError, "Range start must be smaller than stop");
+    goto done;
   }
 
   gst_value_set_fraction_range (value, &vmin, &vmax);
-  g_value_unset (&vmin);
-  g_value_unset (&vmax);
+  ret = 0;
 
-  return 0;
-
-fail:
-  PyErr_SetString (PyExc_KeyError,
-      "Object is not compatible with Gst.FractionRange");
-  return -1;
+done:
+  if (G_IS_VALUE (&vmin))
+    g_value_unset (&vmin);
+  if (G_IS_VALUE (&vmax))
+    g_value_unset (&vmax);
+  Py_XDECREF (max);
+  Py_XDECREF (min);
+  return ret;
 }
 
 static PyObject *
-gi_gst_array_from_value (const GValue * value)
+gi_gst_sequence_from_value (const GValue * value, const gchar * type_name,
+    guint (*get_size) (const GValue *),
+    const GValue * (*get_value) (const GValue *, guint))
 {
-  PyObject *list, *array_type, *array;
-  gint i;
+  PyObject *list, *seq_type, *seq;
+  guint i, size;
 
-  list = PyList_New (gst_value_array_get_size (value));
+  seq_type = gi_gst_get_type (type_name);
+  if (seq_type == NULL)
+    return NULL;
 
-  for (i = 0; i < gst_value_array_get_size (value); i++) {
-    const GValue *v = gst_value_array_get_value (value, i);
-    PyList_SET_ITEM (list, i, pyg_value_as_pyobject (v, TRUE));
+  size = get_size (value);
+  list = PyList_New (size);
+  if (list == NULL) {
+    Py_DECREF (seq_type);
+    return NULL;
   }
 
-  array_type = gi_gst_get_type ("ValueArray");
-  array = PyObject_CallFunction (array_type, "N", list);
+  for (i = 0; i < size; i++) {
+    const GValue *v = get_value (value, i);
+    PyObject *item = pyg_value_as_pyobject (v, TRUE);
 
-  Py_DECREF (array_type);
+    if (item == NULL) {
+      Py_DECREF (list);
+      Py_DECREF (seq_type);
+      return NULL;
+    }
+    PyList_SET_ITEM (list, i, item);
+  }
 
-  return array;
+  seq = PyObject_CallFunction (seq_type, "O", list);
+  Py_DECREF (list);
+  Py_DECREF (seq_type);
+
+  return seq;
 }
 
 static int
-gi_gst_array_to_value (GValue * value, PyObject * object)
+gi_gst_sequence_to_value (GValue * value, PyObject * object,
+    GType container_type, void (*append_and_take) (GValue *, GValue *))
 {
-  gint len, i;
+  Py_ssize_t len, i;
+  GValue tmp = G_VALUE_INIT;
+
+  if (Py_EnterRecursiveCall (" while converting Gst sequence value"))
+    return -1;
 
   len = PySequence_Length (object);
+  if (len < 0)
+    goto leave;
+
+  g_value_init (&tmp, container_type);
 
   for (i = 0; i < len; i++) {
     GValue v = G_VALUE_INIT;
@@ -407,34 +583,71 @@ gi_gst_array_to_value (GValue * value, PyObject * object)
     PyObject *item;
 
     item = PySequence_GetItem (object, i);
+    if (item == NULL)
+      goto fail;
 
     if (item == Py_None)
       type = G_TYPE_POINTER;
     else
       type = pyg_type_from_object ((PyObject *) Py_TYPE (item));
 
-    if (type == G_TYPE_NONE) {
+    if (!G_TYPE_IS_VALUE (type)) {
+      if (!PyErr_Occurred ())
+        PyErr_Format (PyExc_TypeError, "Cannot convert '%s' object to a GValue",
+            Py_TYPE (item)->tp_name);
       Py_DECREF (item);
       goto fail;
     }
 
     g_value_init (&v, type);
 
-    if (pyg_value_from_pyobject (&v, item) < 0) {
+    if (pyg_value_from_pyobject_with_error (&v, item) < 0) {
+      if (!PyErr_Occurred ())
+        PyErr_Format (PyExc_TypeError,
+            "Cannot convert '%s' object to GType %s",
+            Py_TYPE (item)->tp_name, g_type_name (type));
+      g_value_unset (&v);
       Py_DECREF (item);
       goto fail;
     }
 
-    gst_value_array_append_and_take_value (value, &v);
+    if (!gi_gst_value_list_or_array_are_compatible (&tmp, &v)) {
+      PyErr_Format (PyExc_TypeError,
+          "Cannot append incompatible GType %s to %s",
+          g_type_name (type), g_type_name (container_type));
+      g_value_unset (&v);
+      Py_DECREF (item);
+      goto fail;
+    }
+
+    append_and_take (&tmp, &v);
     Py_DECREF (item);
   }
 
+  g_value_unset (value);
+  *value = tmp;
+  Py_LeaveRecursiveCall ();
   return 0;
 
 fail:
-  PyErr_SetString (PyExc_KeyError,
-      "Object is not compatible with Gst.ValueArray");
+  g_value_unset (&tmp);
+leave:
+  Py_LeaveRecursiveCall ();
   return -1;
+}
+
+static PyObject *
+gi_gst_array_from_value (const GValue * value)
+{
+  return gi_gst_sequence_from_value (value, "ValueArray",
+      gst_value_array_get_size, gst_value_array_get_value);
+}
+
+static int
+gi_gst_array_to_value (GValue * value, PyObject * object)
+{
+  return gi_gst_sequence_to_value (value, object, GST_TYPE_ARRAY,
+      gst_value_array_append_and_take_value);
 }
 
 static PyObject *
@@ -443,8 +656,11 @@ gi_gst_bitmask_from_value (const GValue * value)
   PyObject *val, *bitmask_type;
 
   bitmask_type = gi_gst_get_type ("Bitmask");
-  val = PyObject_CallFunction (bitmask_type, "L",
-      gst_value_get_bitmask (value));
+  if (bitmask_type == NULL)
+    return NULL;
+
+  val = PyObject_CallFunction (bitmask_type, "K",
+      (unsigned long long) gst_value_get_bitmask (value));
   Py_DECREF (bitmask_type);
 
   return val;
@@ -453,81 +669,50 @@ gi_gst_bitmask_from_value (const GValue * value)
 static int
 gi_gst_bitmask_to_value (GValue * value, PyObject * object)
 {
-  PyObject *v = PyObject_GetAttrString (object, "v");
-  if (v == NULL)
-    goto fail;
+  PyObject *v;
+  unsigned long long bitmask;
 
-  gst_value_set_bitmask (value, PyLong_AsLong (v));
+  G_STATIC_ASSERT (sizeof (unsigned long long) == sizeof (guint64));
+
+  v = PyObject_GetAttrString (object, "v");
+  if (v == NULL)
+    return -1;
+
+  bitmask = PyLong_AsUnsignedLongLong (v);
+  if (bitmask == (unsigned long long) -1 && PyErr_Occurred ()) {
+    long long signed_bitmask;
+
+    if (!PyErr_ExceptionMatches (PyExc_OverflowError)) {
+      Py_DECREF (v);
+      return -1;
+    }
+    PyErr_Clear ();
+    signed_bitmask = PyLong_AsLongLong (v);
+    if (signed_bitmask == -1 && PyErr_Occurred ()) {
+      Py_DECREF (v);
+      return -1;
+    }
+    bitmask = (unsigned long long) signed_bitmask;
+  }
+  Py_DECREF (v);
+
+  gst_value_set_bitmask (value, bitmask);
 
   return 0;
-
-fail:
-  PyErr_SetString (PyExc_KeyError, "Object is not compatible with Gst.Bitmask");
-  return -1;
 }
 
 static PyObject *
 gi_gst_list_from_value (const GValue * value)
 {
-  PyObject *list, *value_list_type, *value_list;
-  gint i;
-
-  list = PyList_New (gst_value_list_get_size (value));
-
-  for (i = 0; i < gst_value_list_get_size (value); i++) {
-    const GValue *v = gst_value_list_get_value (value, i);
-    PyList_SET_ITEM (list, i, pyg_value_as_pyobject (v, TRUE));
-  }
-
-  value_list_type = gi_gst_get_type ("ValueList");
-  value_list = PyObject_CallFunction (value_list_type, "N", list);
-
-  Py_DECREF (value_list_type);
-
-  return value_list;
+  return gi_gst_sequence_from_value (value, "ValueList",
+      gst_value_list_get_size, gst_value_list_get_value);
 }
 
 static int
 gi_gst_list_to_value (GValue * value, PyObject * object)
 {
-  gint len, i;
-
-  len = PySequence_Length (object);
-
-  for (i = 0; i < len; i++) {
-    GValue v = G_VALUE_INIT;
-    GType type;
-    PyObject *item;
-
-    item = PySequence_GetItem (object, i);
-
-    if (item == Py_None)
-      type = G_TYPE_POINTER;
-    else
-      type = pyg_type_from_object ((PyObject *) Py_TYPE (item));
-
-    if (type == G_TYPE_NONE) {
-      Py_DECREF (item);
-      goto fail;
-    }
-
-    g_value_init (&v, type);
-
-    if (pyg_value_from_pyobject (&v, item) < 0) {
-      Py_DECREF (item);
-      goto fail;
-    }
-
-    gst_value_list_append_and_take_value (value, &v);
-    Py_DECREF (item);
-  }
-
-  return 0;
-
-fail:
-  PyErr_SetString (PyExc_KeyError,
-      "Object is not compatible with Gst.ValueList");
-  return -1;
+  return gi_gst_sequence_to_value (value, object, GST_TYPE_LIST,
+      gst_value_list_append_and_take_value);
 }
 
 static void
@@ -1916,7 +2101,10 @@ PYGLIB_MODULE_START (_gi_gst, "_gi_gst")
   GST_DEBUG_CATEGORY_INIT (python_debug, "python", GST_DEBUG_FG_GREEN,
       "python code using gst-python");
 
-  pygobject_init (3, 0, 0);
+  if (!pygobject_init (3, 10, 0)) {
+    Py_XDECREF (module);
+    return NULL;
+  }
 
   d = PyModule_GetDict (module);
   gi_gst_register_types (d);

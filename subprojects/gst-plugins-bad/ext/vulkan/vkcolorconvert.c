@@ -54,9 +54,17 @@
 GST_DEBUG_CATEGORY (gst_debug_vulkan_color_convert);
 #define GST_CAT_DEFAULT gst_debug_vulkan_color_convert
 
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+#define GST_VULKAN_P010_VIDEO_FORMAT GST_VIDEO_FORMAT_P010_10LE
+#define GST_VULKAN_P010_VIDEO_FORMAT_STR "P010_10LE"
+#else
+#define GST_VULKAN_P010_VIDEO_FORMAT GST_VIDEO_FORMAT_P010_10BE
+#define GST_VULKAN_P010_VIDEO_FORMAT_STR "P010_10BE"
+#endif
+
 /* Shader table size: 8 RGB-like formats converted between each other, plus
- * 8 RGB-like formats * 4 YUV-like formats * 2 directions (RGB<->YUV). */
-#define N_SHADER_INFO (8*8 + 8*5*2)
+ * 8 RGB-like formats * 6 YUV-like formats * 2 directions (RGB<->YUV). */
+#define N_SHADER_INFO (8*8 + 8*6*2)
 static shader_info shader_infos[N_SHADER_INFO];
 
 static void
@@ -518,6 +526,7 @@ video_format_to_reorder (GstVideoFormat v_format, gint * reorder,
       break;
     case GST_VIDEO_FORMAT_I420:
     case GST_VIDEO_FORMAT_NV12:
+    case GST_VULKAN_P010_VIDEO_FORMAT:
       reorder[0] = 0;
       reorder[1] = 1;
       reorder[2] = 2;
@@ -776,7 +785,8 @@ GST_STATIC_PAD_TEMPLATE ("sink",
     GST_PAD_ALWAYS,
     GST_STATIC_CAPS (GST_VIDEO_CAPS_MAKE_WITH_FEATURES
         (GST_CAPS_FEATURE_MEMORY_VULKAN_IMAGE,
-            "{ BGRA, RGBA, ABGR, ARGB, BGRx, RGBx, xBGR, xRGB, AYUV, YUY2, NV12, I420, AV12 }")));
+            "{ BGRA, RGBA, ABGR, ARGB, BGRx, RGBx, xBGR, xRGB, AYUV, YUY2, NV12, I420, AV12, "
+            GST_VULKAN_P010_VIDEO_FORMAT_STR " }")));
 
 static GstStaticPadTemplate gst_vulkan_src_template =
 GST_STATIC_PAD_TEMPLATE ("src",
@@ -784,7 +794,8 @@ GST_STATIC_PAD_TEMPLATE ("src",
     GST_PAD_ALWAYS,
     GST_STATIC_CAPS (GST_VIDEO_CAPS_MAKE_WITH_FEATURES
         (GST_CAPS_FEATURE_MEMORY_VULKAN_IMAGE,
-            "{ BGRA, RGBA, ABGR, ARGB, BGRx, RGBx, xBGR, xRGB, AYUV, YUY2, NV12, I420, AV12 }")));
+            "{ BGRA, RGBA, ABGR, ARGB, BGRx, RGBx, xBGR, xRGB, AYUV, YUY2, NV12, I420, AV12, "
+            GST_VULKAN_P010_VIDEO_FORMAT_STR " }")));
 
 enum
 {
@@ -833,6 +844,8 @@ fill_shader_info (void)
 /*    {GST_VIDEO_FORMAT_UYVY, yuy2_to_rgb_frag, yuy2_to_rgb_frag_size,
         rgb_to_yuy2_frag, rgb_to_yuy2_frag_size},*/
     {GST_VIDEO_FORMAT_NV12, nv12_to_rgb_frag, nv12_to_rgb_frag_size,
+        rgb_to_nv12_frag, rgb_to_nv12_frag_size, NULL, 0},
+    {GST_VULKAN_P010_VIDEO_FORMAT, nv12_to_rgb_frag, nv12_to_rgb_frag_size,
         rgb_to_nv12_frag, rgb_to_nv12_frag_size, NULL, 0},
     {GST_VIDEO_FORMAT_I420, i420_to_rgb_frag, i420_to_rgb_frag_size,
         rgb_to_i420_frag, rgb_to_i420_frag_size, NULL, 0},
@@ -996,7 +1009,7 @@ _init_supported_formats (GstVulkanDevice * device, gboolean output,
       "BGRx", "BGRA", "xRGB", "xBGR", "ARGB", "ABGR", NULL);
 
   _append_value_string_list (supported_formats, "AYUV", "YUY2", /*"UYVY", */
-      "NV12", "I420", "AV12", NULL);
+      "NV12", "I420", "AV12", GST_VULKAN_P010_VIDEO_FORMAT_STR, NULL);
 }
 
 /* copies the given caps */
@@ -1400,6 +1413,11 @@ gst_vulkan_color_convert_transform (GstBaseTransform * bt, GstBuffer * inbuf,
           VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      if (!mem) {
+        g_set_error_literal (&error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+            "Failed to allocate replacement output image");
+        goto error;
+      }
       render_img_mems[i] = (GstVulkanImageMemory *) mem;
       need_render_buf = TRUE;
       GST_LOG_OBJECT (conv, "using replacement output memory %p for plane %u",
@@ -1423,12 +1441,17 @@ gst_vulkan_color_convert_transform (GstBaseTransform * bt, GstBuffer * inbuf,
     GstMemory *img_mem = gst_buffer_peek_memory (render_buf, i);
     if (!gst_is_vulkan_image_memory (img_mem)) {
       g_set_error_literal (&error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
-          "Input memory must be a GstVulkanImageMemory");
+          "Output memory must be a GstVulkanImageMemory");
       goto error;
     }
     render_img_views[i] =
         gst_vulkan_get_or_create_image_view ((GstVulkanImageMemory *)
         img_mem);
+    if (!render_img_views[i]) {
+      g_set_error_literal (&error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+          "Failed to create output image view");
+      goto error;
+    }
     // image views are kept alive by the parent image
   }
 
@@ -1566,8 +1589,16 @@ error:
   for (i = 0; i < out_n_planes; i++)
     gst_clear_vulkan_image_view (&render_img_views[i]);
 
-  if (need_render_buf)
-    gst_clear_buffer (&render_buf);
+  if (need_render_buf) {
+    if (render_buf) {
+      gst_clear_buffer (&render_buf);
+    } else {
+      for (i = 0; i < out_n_planes; i++) {
+        if (render_img_mems[i] && render_img_mems[i] != out_img_mems[i])
+          gst_memory_unref ((GstMemory *) render_img_mems[i]);
+      }
+    }
+  }
 
   gst_clear_vulkan_command_buffer (&cmd_buf);
 

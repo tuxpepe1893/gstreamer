@@ -144,14 +144,15 @@ base_tests = [
   [['libs/vkimage.c'], not gstvulkan_dep.found(), [gstvulkan_dep]],
   [['libs/vkinstance.c'], not gstvulkan_dep.found(), [gstvulkan_dep]],
   [['libs/vkimagebufferpool.c'], not gstvulkan_dep.found(), [gstvulkan_dep]],
+  [['libs/vkbufferpool.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstvulkan_dep]],
   [['libs/vkoperation.c'], not gstvulkan_dep.found(), [gstvulkan_dep]],
   [['libs/vkvideodecode.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstvulkan_dep]],
   [['libs/vkvideoencodeh264.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstvulkan_dep, gstcodecparsers_dep]],
   [['libs/vkvideoencodeh265.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstvulkan_dep, gstcodecparsers_dep]],
   [['libs/vkvideoencodeav1.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstvulkan_dep, gstcodecparsers_dep]],
   [['libs/h26xgopmapper.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstcodecparsers_dep], ['../../ext/vulkan/base/gsth26xgopmapper.c']],
-  [['libs/h264encoder.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstcodecparsers_dep, gstvideo_dep], ['../../ext/vulkan/base/gsth264encoder.c', '../../ext/vulkan/base/gsth26xgopmapper.c']],
-  [['libs/h265encoder.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstcodecparsers_dep, gstvideo_dep], ['../../ext/vulkan/base/gsth265encoder.c', '../../ext/vulkan/base/gsth26xgopmapper.c']],
+  [['libs/h264encoder.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstcodecparsers_dep, gstvideo_dep, gstpbutils_dep], ['../../ext/vulkan/base/gsth264encoder.c', '../../ext/vulkan/base/gsth26xgopmapper.c']],
+  [['libs/h265encoder.c'], not gstvulkan_dep.found() or vulkan_conf.get('GST_VULKAN_HAVE_VIDEO_EXTENSIONS') != 1, [gstcodecparsers_dep, gstvideo_dep, gstpbutils_dep], ['../../ext/vulkan/base/gsth265encoder.c', '../../ext/vulkan/base/gsth26xgopmapper.c']],
   [['libs/d3d11device.cpp'], not gstd3d11_dep.found(), [gstd3d11_dep]],
   [['libs/d3d11memory.c'], not gstd3d11_dep.found(), [gstd3d11_dep]],
   [['libs/cudaconverter.c'], not gstcuda_dep.found(), [gstcuda_dep, gstcuda_stub_dep]],
@@ -323,7 +324,7 @@ foreach t : base_tests
 
   extra_sources = t.get(3, [ ])
   is_parallel = t.get(4, true)
-  extra_suites = t.get(5, [ ])
+  extra_suites = t.get(5, [''])
 
   if not skip_test
     exe = executable(test_name, fnames, extra_sources,

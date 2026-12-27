@@ -1081,7 +1081,7 @@ gst_interlace_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
   return ret;
 }
 
-static void
+static gboolean
 copy_fields (GstInterlace * interlace, GstBuffer * dest, GstBuffer * src,
     int field_index)
 {
@@ -1100,7 +1100,7 @@ copy_fields (GstInterlace * interlace, GstBuffer * dest, GstBuffer * src,
   n_planes = GST_VIDEO_FRAME_N_PLANES (&dframe);
 
   for (i = 0; i < n_planes; i++) {
-    gint cheight, cwidth;
+    gint cheight, cwidth, sheight, src_field;
     gint ss, ds;
 
     d = GST_VIDEO_FRAME_PLANE_DATA (&dframe, i);
@@ -1110,36 +1110,37 @@ copy_fields (GstInterlace * interlace, GstBuffer * dest, GstBuffer * src,
     ss = GST_VIDEO_FRAME_PLANE_STRIDE (&sframe, i);
 
     d += field_index * ds;
-    if (!interlace->switch_fields) {
-      s += field_index * ss;
-    } else {
-      s += (field_index ^ 1) * ss;
-    }
 
     cheight = GST_VIDEO_FRAME_COMP_HEIGHT (&dframe, i);
+    sheight = GST_VIDEO_FRAME_COMP_HEIGHT (&sframe, i);
+    src_field = interlace->switch_fields ? (field_index ^ 1) : field_index;
     cwidth = MIN (ABS (ss), ABS (ds));
 
     for (j = field_index; j < cheight; j += 2) {
-      memcpy (d, s, cwidth);
+      /* For odd heights the source field can have fewer rows. */
+      if (src_field >= sheight)
+        memset (d, 0, cwidth);
+      else
+        memcpy (d, s + src_field * ss, cwidth);
       d += ds * 2;
-      s += ss * 2;
+      src_field += 2;
     }
   }
 
   gst_video_frame_unmap (&dframe);
   gst_video_frame_unmap (&sframe);
-  return;
+  return TRUE;
 
 dest_map_failed:
   {
     GST_ERROR_OBJECT (interlace, "failed to map dest");
-    return;
+    return FALSE;
   }
 src_map_failed:
   {
     GST_ERROR_OBJECT (interlace, "failed to map src");
     gst_video_frame_unmap (&dframe);
-    return;
+    return FALSE;
   }
 }
 
@@ -1153,6 +1154,11 @@ copy_field (GstInterlace * interlace, GstBuffer * src, int field_index)
   dest =
       gst_buffer_new_allocate (NULL, GST_VIDEO_INFO_SIZE (&interlace->out_info),
       NULL);
+  if (G_UNLIKELY (!dest)) {
+    GST_ELEMENT_ERROR (interlace, CORE, FAILED, ("Failed to allocate buffer"),
+        ("Failed to allocate buffer for field %d", field_index));
+    return NULL;
+  }
 
   if (!gst_video_frame_map (&dframe, &interlace->out_info, dest, GST_MAP_WRITE))
     goto dest_map_failed;
@@ -1232,6 +1238,7 @@ gst_interlace_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
   GstClockTime timestamp;
   gboolean allow_rff, top_field_first, alternate;
   GstInterlacePattern pattern;
+  GstBuffer *output_buffer = NULL, *output_buffer2 = NULL;
 
   timestamp = GST_BUFFER_TIMESTAMP (buffer);
 
@@ -1311,11 +1318,13 @@ gst_interlace_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
 
   num_fields = interlace->stored_fields + current_fields;
   while (num_fields >= 2) {
-    GstBuffer *output_buffer, *output_buffer2 = NULL;
     guint n_output_fields;
     gboolean interlaced = FALSE;
     GstVideoInfo *in_info = &interlace->info;
     GstVideoInfo *out_info = &interlace->out_info;
+
+    output_buffer = NULL;
+    output_buffer2 = NULL;
 
     GST_DEBUG ("have %d fields, %d current, %d stored",
         num_fields, current_fields, interlace->stored_fields);
@@ -1328,21 +1337,29 @@ gst_interlace_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
         output_buffer = copy_field (interlace, interlace->stored_frame,
             interlace->field_index);
         if (!output_buffer)
-          return GST_FLOW_ERROR;
+          goto error;
         /* take the second field from the incoming buffer */
         output_buffer2 = copy_field (interlace, buffer,
             interlace->field_index ^ 1);
         if (!output_buffer2)
-          return GST_FLOW_ERROR;
+          goto error;
       } else {
         output_buffer =
             gst_buffer_new_and_alloc (GST_VIDEO_INFO_SIZE (out_info));
+        if (G_UNLIKELY (!output_buffer)) {
+          GST_ELEMENT_ERROR (interlace, CORE, FAILED,
+              ("Failed to allocate buffer"),
+              ("Failed to allocate output buffer"));
+          goto error;
+        }
         /* take the first field from the stored frame */
-        copy_fields (interlace, output_buffer, interlace->stored_frame,
-            interlace->field_index);
+        if (!copy_fields (interlace, output_buffer, interlace->stored_frame,
+                interlace->field_index))
+          goto error;
         /* take the second field from the incoming buffer */
-        copy_fields (interlace, output_buffer, buffer,
-            interlace->field_index ^ 1);
+        if (!copy_fields (interlace, output_buffer, buffer,
+                interlace->field_index ^ 1))
+          goto error;
       }
 
       interlace->stored_fields--;
@@ -1353,33 +1370,35 @@ gst_interlace_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
       if (alternate) {
         output_buffer = copy_field (interlace, buffer, interlace->field_index);
         if (!output_buffer)
-          return GST_FLOW_ERROR;
+          goto error;
         output_buffer2 =
             copy_field (interlace, buffer, interlace->field_index ^ 1);
         if (!output_buffer2)
-          return GST_FLOW_ERROR;
+          goto error;
       } else {
         GstVideoFrame dframe, sframe;
 
         output_buffer =
             gst_buffer_new_and_alloc (GST_VIDEO_INFO_SIZE (out_info));
+        if (G_UNLIKELY (!output_buffer)) {
+          GST_ELEMENT_ERROR (interlace, CORE, FAILED,
+              ("Failed to allocate buffer"),
+              ("Failed to allocate output buffer"));
+          goto error;
+        }
 
         if (!gst_video_frame_map (&dframe,
                 out_info, output_buffer, GST_MAP_WRITE)) {
           GST_ELEMENT_ERROR (interlace, CORE, FAILED,
               ("Failed to write map buffer"), ("Failed to map output buffer"));
-          gst_buffer_unref (output_buffer);
-          gst_buffer_unref (buffer);
-          return GST_FLOW_ERROR;
+          goto error;
         }
 
         if (!gst_video_frame_map (&sframe, in_info, buffer, GST_MAP_READ)) {
           GST_ELEMENT_ERROR (interlace, CORE, FAILED,
               ("Failed to read map buffer"), ("Failed to map input buffer"));
           gst_video_frame_unmap (&dframe);
-          gst_buffer_unref (output_buffer);
-          gst_buffer_unref (buffer);
-          return GST_FLOW_ERROR;
+          goto error;
         }
 
         gst_video_frame_copy (&dframe, &sframe);
@@ -1563,6 +1582,14 @@ gst_interlace_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
     gst_buffer_unref (buffer);
   }
   return ret;
+
+error:
+  g_clear_pointer (&output_buffer, gst_buffer_unref);
+  g_clear_pointer (&output_buffer2, gst_buffer_unref);
+  g_clear_pointer (&interlace->stored_frame, gst_buffer_unref);
+  interlace->stored_fields = 0;
+  gst_buffer_unref (buffer);
+  return GST_FLOW_ERROR;
 }
 
 static void

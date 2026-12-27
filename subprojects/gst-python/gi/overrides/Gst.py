@@ -969,8 +969,12 @@ __all__.append('ValueList')
 
 
 class TagList(Gst.TagList):
-    def __init__(self):
-        Gst.TagList.__init__(self)
+    def __new__(cls: type[Self]) -> Self:
+        return TagList.new_empty()  # type: ignore[return-value]
+
+    def __init__(self) -> None:
+        # Arguments are used by __new__(), don't pass them to Boxed.__init__()
+        pass
 
     def __getitem__(self, index: int) -> typing.Any:
         if index >= self.n_tags():
@@ -988,11 +992,10 @@ class TagList(Gst.TagList):
     def keys(self) -> typing.Iterable[str]:
         keys = set()
 
-        def foreach(list, fid: str, udata):
+        def foreach(list: Gst.TagList, fid: str) -> None:
             keys.add(fid)
-            return True
 
-        self.foreach(foreach, None, None)
+        self.foreach(foreach)
         return keys
 
     def enumerate(self) -> map[tuple[str, typing.Any]]:

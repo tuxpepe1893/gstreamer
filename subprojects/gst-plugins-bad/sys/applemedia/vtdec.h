@@ -47,7 +47,7 @@ G_BEGIN_DECLS
 typedef struct _GstVtdec GstVtdec;
 typedef struct _GstVtdecClass GstVtdecClass;
 
-#define GST_VTDEC_DPB_MAX_SIZE 16
+#define GST_VTDEC_REORDER_QUEUE_MAX_SIZE 16
 
 struct _GstVtdec
 {
@@ -62,7 +62,7 @@ struct _GstVtdec
 #endif
 
   GstVecDeque *reorder_queue;
-  gint dbp_size;
+  gint reorder_queue_size;
   GMutex queue_mutex;
   GCond queue_cond;
 
@@ -87,6 +87,7 @@ struct _GstVtdec
 
   GstBuffer *vp9_vpcc;
 
+  gboolean jpeg_software;
   CMVideoCodecType cm_format;
 };
 

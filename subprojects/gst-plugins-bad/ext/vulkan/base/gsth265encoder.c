@@ -49,6 +49,8 @@
 #include "config.h"
 #endif
 
+#include <gst/pbutils/pbutils.h>
+
 #include "gsth265encoder.h"
 
 /**
@@ -87,6 +89,10 @@ static const GstH265LevelDescriptor _h265_levels[] = {
   {  "6",     GST_H265_LEVEL_L6,   35651584,    60000,  240000,  600,  22, 20,  1069547520, 60000,  240000, 8, 4 },
   {  "6.1",   GST_H265_LEVEL_L6_1, 35651584,    120000, 480000,  600,  22, 20,  2139095040, 120000, 480000, 8, 4 },
   {  "6.2",   GST_H265_LEVEL_L6_2, 35651584,    240000, 800000,  600,  22, 20,  4278190080, 240000, 800000, 6, 4 },
+  {  "6.3",   GST_H265_LEVEL_L6_3, 80216064,    240000, 1600000, 600,  22, 20,  4812963840ULL, 320000, 1600000, 6, 4 },
+  {  "7",     GST_H265_LEVEL_L7,   142606336,   240000, 1600000, 1800, 44, 40,  4812963840ULL, 320000, 1600000, 6, 4 },
+  {  "7.1",   GST_H265_LEVEL_L7_1, 142606336,   480000, 3200000, 1800, 44, 40,  8556380160ULL, 480000, 3200000, 6, 4 },
+  {  "7.2",   GST_H265_LEVEL_L7_2, 142606336,   960000, 6400000, 1800, 44, 40,  17112760320ULL, 960000, 6400000, 6, 4 },
 };
 
 /* Table A-2 - CPB BR NAL factor + H.10.2.1 (r) */
@@ -448,14 +454,16 @@ ensure_and_adjust_gop_parameters (GstH265Encoder * self)
       GST_INFO_OBJECT (self, "Lowering the number of num_bframes to %d",
           priv->gop.params.num_bframes);
     }
+  } else if (priv->gop.params.idr_period <= 1) {
+    if (priv->gop.params.num_bframes > 0) {
+      priv->gop.params.num_bframes = 0;
+      GST_INFO_OBJECT (self, "Lowering the number of num_bframes to %d",
+          priv->gop.params.num_bframes);
+    }
   } else {
     /* begin and end should be reference */
-    if (priv->gop.params.num_bframes > priv->gop.params.idr_period - 1 - 1) {
-      if (priv->gop.params.idr_period > 1) {
-        priv->gop.params.num_bframes = priv->gop.params.idr_period - 1 - 1;
-      } else {
-        priv->gop.params.num_bframes = 0;
-      }
+    if (priv->gop.params.num_bframes > priv->gop.params.idr_period - 2) {
+      priv->gop.params.num_bframes = priv->gop.params.idr_period - 2;
       GST_INFO_OBJECT (self, "Lowering the number of num_bframes to %d",
           priv->gop.params.num_bframes);
     }
@@ -2040,20 +2048,6 @@ _h265_get_chroma_idc (GstVideoInfo * info)
   return _chroma_idc_from_finfo (info->finfo);
 }
 
-static guint8
-_h265_get_level_idc (const gchar * level)
-{
-  if (!level)
-    return 0;
-
-  for (int i = 0; i < G_N_ELEMENTS (_h265_levels); i++) {
-    if (strcmp (level, _h265_levels[i].name) == 0)
-      return _h265_levels[i].level_idc;
-  }
-
-  return 0;
-}
-
 /* *INDENT-OFF* */
 /* TODO: merge with _h265_profiles */
 static const struct {
@@ -2156,7 +2150,7 @@ _fill_profile_candidate (const GValue * profile, const GValue * level,
     return FALSE;
 
   candidate->level = level && G_VALUE_HOLDS_STRING (level) ?
-      _h265_get_level_idc (g_value_get_string (level)) : 0;
+      gst_codec_utils_h265_get_level_idc (g_value_get_string (level)) : 0;
   candidate->profile_name = g_strdup (profile_name);
   return TRUE;
 }
@@ -4466,6 +4460,15 @@ gst_h265_get_level_descriptor (const GstH265ProfileTierLevel * ptl,
     if (tile_cols > level->max_tile_columns)
       continue;
 
+    /* Table A.9 sample-rate constraint */
+    if (GST_VIDEO_INFO_FPS_N (in_info) > 0
+        && GST_VIDEO_INFO_FPS_D (in_info) > 0) {
+      guint64 samples_per_sec = gst_util_uint64_scale (pic_size,
+          GST_VIDEO_INFO_FPS_N (in_info), GST_VIDEO_INFO_FPS_D (in_info));
+      if (samples_per_sec > level->max_luma_sr)
+        continue;
+    }
+
     if (tier_flag)
       max_br = level->max_br_tier_high;
     else
@@ -4494,6 +4497,26 @@ gst_h265_get_level_descriptor (const GstH265ProfileTierLevel * ptl,
   return NULL;
 }
 
+/**
+ * gst_h265_get_level_descriptor_by_idc:
+ * @level_idc: a #GstH265Level
+ *
+ * Returns: the #GstH265LevelDescriptor for @level_idc, or %NULL if the level
+ *   is unknown.
+ *
+ * Since: 1.30
+ */
+const GstH265LevelDescriptor *
+gst_h265_get_level_descriptor_by_idc (GstH265Level level_idc)
+{
+  for (guint i = 0; i < G_N_ELEMENTS (_h265_levels); i++) {
+    if (_h265_levels[i].level_idc == level_idc)
+      return &_h265_levels[i];
+  }
+
+  return NULL;
+}
+
 /* Maximum sizes for common headers (in bits) */
 #define GST_H265_MAX_PROFILE_TIER_LEVEL_SIZE 684
 #define GST_H265_MAX_VPS_HDR_SIZE 13781
@@ -4517,7 +4540,6 @@ gsize
 gst_h265_calculate_coded_size (const GstH265SPS * sps, guint num_slices)
 {
   gsize codedbuf_size = 0;
-  guint i;
 
   g_return_val_if_fail (sps && num_slices >= 1, 0);
 
@@ -4539,13 +4561,10 @@ gst_h265_calculate_coded_size (const GstH265SPS * sps, guint num_slices)
       g_assert_not_reached ();
   }
 
-  for (i = 0; i < G_N_ELEMENTS (_h265_levels); i++) {
-    const GstH265LevelDescriptor *level = &_h265_levels[i];
-    if (level->level_idc == sps->profile_tier_level.level_idc)
-      break;
-  }
+  const GstH265LevelDescriptor *level =
+      gst_h265_get_level_descriptor_by_idc (sps->profile_tier_level.level_idc);
 
-  if (i == G_N_ELEMENTS (_h265_levels)) {
+  if (!level) {
     GST_ERROR ("Invalid level IDC %d", sps->profile_tier_level.level_idc);
     return 0;
   }
@@ -4553,9 +4572,8 @@ gst_h265_calculate_coded_size (const GstH265SPS * sps, guint num_slices)
   /* overflow chances are very low */
   codedbuf_size = gst_util_uint64_scale (codedbuf_size,
       8 + sps->bit_depth_luma_minus8, 8);
-  g_assert (_h265_levels[i].min_cr_main >= 2);
-  codedbuf_size =
-      codedbuf_size / (_h265_levels[i].min_cr_main / 2 /* for safety */ );
+  g_assert (level->min_cr_main >= 2);
+  codedbuf_size = codedbuf_size / (level->min_cr_main / 2 /* for safety */ );
 
   /* FIXME: Using only a rough approximation for bitstream headers.
    * Not taken into account: ScalingList, RefPicListModification,

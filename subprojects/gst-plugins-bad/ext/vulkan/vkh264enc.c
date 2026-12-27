@@ -54,6 +54,8 @@
 #include "config.h"
 #endif
 
+#include <gst/pbutils/pbutils.h>
+
 #include "vkh264enc.h"
 
 #include <gst/codecparsers/gsth264bitwriter.h>
@@ -103,6 +105,7 @@ struct _GstVulkanH264Encoder
   /* sequence configuration */
   GstVulkanVideoProfile profile;
   StdVideoH264LevelIdc level;
+  guint level_max_bitrate;
   GstH264SPS sps;
   GstH264PPS pps;
   gsize coded_buffer_size;
@@ -129,6 +132,9 @@ struct _GstVulkanH264Encoder
   } prop;
 
   gboolean update_props;
+
+  gboolean rc_dirty;
+  gboolean qp_bounds_dirty;
 
   struct
   {
@@ -478,8 +484,13 @@ static inline void
 _configure_rate_control (GstVulkanH264Encoder * self,
     GstVulkanVideoCapabilities * vk_caps)
 {
-  self->rc.bitrate =
-      CLAMP (self->rc.bitrate, 1, vk_caps->encoder.caps.maxBitrate / 1024);
+  guint max_bitrate = vk_caps->encoder.caps.maxBitrate / 1024;
+
+  if (self->level_max_bitrate > 0)
+    max_bitrate = MIN (max_bitrate, self->level_max_bitrate);
+
+  self->rc.bitrate = CLAMP (self->rc.bitrate, 1, max_bitrate);
+
   update_property_uint (self, &self->prop.bitrate, self->rc.bitrate,
       PROP_BITRATE);
 
@@ -492,9 +503,7 @@ _configure_rate_control (GstVulkanH264Encoder * self,
       /* by default max bitrate is 66% from vah264enc (target_percentage) */
       self->rc.max_bitrate = (guint)
           gst_util_uint64_scale_int (self->rc.bitrate, 100, 66);
-      self->rc.max_bitrate =
-          CLAMP (self->rc.max_bitrate, 1,
-          vk_caps->encoder.caps.maxBitrate / 1024);
+      self->rc.max_bitrate = CLAMP (self->rc.max_bitrate, 1, max_bitrate);
       break;
     default:
       break;
@@ -526,6 +535,34 @@ _configure_rate_control (GstVulkanH264Encoder * self,
         GST_TAG_MERGE_REPLACE);
     gst_tag_list_unref (tags);
   }
+}
+
+static gboolean
+_update_live_rate_control (GstVulkanH264Encoder * self)
+{
+  GstVulkanVideoCapabilities vk_caps;
+  guint bitrate;
+
+  if (!gst_vulkan_encoder_is_started (self->encoder))
+    return FALSE;
+
+  GST_OBJECT_LOCK (self);
+  bitrate = self->prop.bitrate;
+  if (bitrate != 0)
+    self->rc.bitrate = bitrate;
+  GST_OBJECT_UNLOCK (self);
+
+  /* The auto-calculated bitrate needs a level and session parameters
+   * recalculation, which is done by the reconfiguration path. */
+  if (bitrate == 0)
+    return FALSE;
+
+  if (!gst_vulkan_encoder_caps (self->encoder, &vk_caps))
+    return FALSE;
+
+  _configure_rate_control (self, &vk_caps);
+
+  return TRUE;
 }
 
 static gboolean
@@ -805,6 +842,14 @@ _build_profile (StdVideoH264ProfileIdc vk_profile,
   /* *INDENT-ON* */
 }
 
+static inline guint
+_h264_level_max_bitrate (GstH264Profile profile,
+    const GstH264LevelLimits * limits)
+{
+  return (guint) ((guint64) limits->max_br *
+      gst_h264_get_cpb_nal_factor (profile) / 1024);
+}
+
 static GstFlowReturn
 gst_vulkan_h264_encoder_new_sequence (GstH264Encoder * encoder,
     GstVideoCodecState * in_state, GstH264Profile profile,
@@ -862,27 +907,32 @@ gst_vulkan_h264_encoder_new_sequence (GstH264Encoder * encoder,
     return GST_FLOW_ERROR;
   }
 
-  if (self->rc.bitrate == 0) {
-    const GstH264LevelDescriptor *desc;
+  const GstH264LevelLimits *level_limits = NULL;
 
-    desc = gst_h264_get_level_descriptor (profile, 0, &in_state->info,
-        dpb_size);
-    if (!desc)
+  if (self->rc.bitrate == 0) {
+    const GstH264LevelLimits *limits;
+
+    limits = gst_codec_utils_h264_get_level_limits (GST_VIDEO_INFO_WIDTH
+        (&in_state->info), GST_VIDEO_INFO_HEIGHT (&in_state->info),
+        GST_VIDEO_INFO_FPS_N (&in_state->info), GST_VIDEO_INFO_FPS_D
+        (&in_state->info), 0, dpb_size, (guint8) profile);
+    if (!limits)
       return GST_FLOW_ERROR;
 
-    self->rc.bitrate =
-        (desc->max_br / 1024) * (gst_h264_get_cpb_nal_factor (profile) / 1024);
+    self->rc.bitrate = _h264_level_max_bitrate (profile, limits);
   }
 
   if (*level == 0) {
-    const GstH264LevelDescriptor *desc;
+    guint bitrate = (guint) MIN ((guint64) self->rc.bitrate * 1024, G_MAXUINT);
 
-    desc = gst_h264_get_level_descriptor (profile,
-        (guint64) self->rc.bitrate * 1024, &in_state->info, dpb_size);
-    if (!desc)
+    level_limits = gst_codec_utils_h264_get_level_limits (GST_VIDEO_INFO_WIDTH
+        (&in_state->info), GST_VIDEO_INFO_HEIGHT (&in_state->info),
+        GST_VIDEO_INFO_FPS_N (&in_state->info), GST_VIDEO_INFO_FPS_D
+        (&in_state->info), bitrate, dpb_size, (guint8) profile);
+    if (!level_limits)
       return GST_FLOW_ERROR;
 
-    *level = desc->level_idc;
+    *level = level_limits->level_idc;
   }
 
   vk_max_level = vk_caps.encoder.codec.h264.maxLevelIdc;
@@ -893,6 +943,10 @@ gst_vulkan_h264_encoder_new_sequence (GstH264Encoder * encoder,
   }
 
   vk_max_level = gst_vulkan_h264_level_idc (*level);
+
+  self->level_max_bitrate = level_limits
+      ? _h264_level_max_bitrate (profile, level_limits) : 0;
+
   skip_start &= self->level == vk_max_level;
 
   /* update quality and rate control since they might changed */
@@ -1768,14 +1822,28 @@ _gst_slice_type_2_vk_pic_type (GstH26XGOP * frame)
 static void
 update_properties_unlocked (GstVulkanH264Encoder * self)
 {
-  if (!self->update_props)
+  gboolean update_props = self->update_props;
+  gboolean rc_dirty = self->rc_dirty;
+  gboolean qp_bounds_dirty = self->qp_bounds_dirty;
+
+  if (!update_props && !rc_dirty)
     return;
 
-  GST_OBJECT_UNLOCK (self);
-  _reset_rc_props (self, NULL);
-  GST_OBJECT_LOCK (self);
-
   self->update_props = FALSE;
+  self->rc_dirty = FALSE;
+  self->qp_bounds_dirty = FALSE;
+
+  GST_OBJECT_UNLOCK (self);
+  /* The rate control mode and the per-frame QP values must be refreshed
+   * before _configure_rate_control(), which depends on the resulting mode. */
+  if (update_props)
+    _reset_rc_props (self, NULL);
+  if ((rc_dirty && _update_live_rate_control (self)) ||
+      (qp_bounds_dirty
+          && self->rc.ratecontrol >
+          VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR))
+    gst_vulkan_encoder_request_rate_control_update (self->encoder);
+  GST_OBJECT_LOCK (self);
 }
 
 static GstFlowReturn
@@ -2185,8 +2253,17 @@ gst_vulkan_h264_encoder_set_property (GObject * object, guint property_id,
   GST_OBJECT_LOCK (self);
   switch (property_id) {
     case PROP_BITRATE:
-      self->prop.bitrate = g_value_get_uint (value);
-      reconfigure = TRUE;
+    {
+      guint bitrate = g_value_get_uint (value);
+
+      if (self->prop.bitrate == bitrate)
+        break;
+
+      self->prop.bitrate = bitrate;
+      self->rc_dirty = TRUE;
+      if (bitrate == 0)
+        reconfigure = TRUE;
+    }
       break;
     case PROP_AUD:
       self->prop.aud = g_value_get_boolean (value);
@@ -2197,7 +2274,13 @@ gst_vulkan_h264_encoder_set_property (GObject * object, guint property_id,
       break;
     case PROP_RATECONTROL:
       self->prop.ratecontrol = g_value_get_enum (value);
-      reconfigure = TRUE;
+      self->update_props = TRUE;
+      /* Recompute the rate control bitrate and buffer values for the new
+       * mode, and send them with a rate-control-only update. The automatic
+       * bitrate (0) still requires the reconfiguration path. */
+      self->rc_dirty = TRUE;
+      if (self->prop.bitrate == 0)
+        reconfigure = TRUE;
       break;
     case PROP_QP_I:
       self->prop.qp_i = g_value_get_uint (value);
@@ -2214,10 +2297,12 @@ gst_vulkan_h264_encoder_set_property (GObject * object, guint property_id,
     case PROP_MAX_QP:
       self->prop.max_qp = g_value_get_uint (value);
       self->update_props = TRUE;
+      self->qp_bounds_dirty = TRUE;
       break;
     case PROP_MIN_QP:
       self->prop.min_qp = g_value_get_uint (value);
       self->update_props = TRUE;
+      self->qp_bounds_dirty = TRUE;
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);

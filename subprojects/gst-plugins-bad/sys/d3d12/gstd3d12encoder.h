@@ -35,6 +35,30 @@ G_BEGIN_DECLS
 
 struct GstD3D12EncoderPrivate;
 
+enum GstD3D12EncoderFrameType
+{
+  GST_D3D12_ENCODER_FRAME_IDR,
+  GST_D3D12_ENCODER_FRAME_P,
+  GST_D3D12_ENCODER_FRAME_B,
+};
+
+enum GstD3D12EncoderPicStruct
+{
+  GST_D3D12_ENCODER_PIC_STRUCT_FRAME = 0,
+  GST_D3D12_ENCODER_PIC_STRUCT_TOP_BOTTOM = 3,
+  GST_D3D12_ENCODER_PIC_STRUCT_BOTTOM_TOP = 4,
+};
+
+GstD3D12EncoderPicStruct gst_d3d12_encoder_get_pic_struct (const GstVideoInfo * info,
+                                                           GstBuffer * buffer);
+
+struct GstD3D12EncoderFrame
+{
+  GstVideoCodecFrame *frame;
+  GstD3D12EncoderFrameType type;
+  guint64 display_order;
+};
+
 struct GstD3D12EncoderConfig
 {
   D3D12_VIDEO_ENCODER_PROFILE_DESC profile_desc;
@@ -49,8 +73,26 @@ struct GstD3D12EncoderConfig
   D3D12_VIDEO_ENCODER_RATE_CONTROL_VBR vbr;
   D3D12_VIDEO_ENCODER_RATE_CONTROL_QVBR qvbr;
   D3D12_VIDEO_ENCODER_RATE_CONTROL rate_control;
+  D3D12_VIDEO_ENCODER_RATE_CONTROL effective_rate_control;
+  gboolean frame_analysis;
+  guint max_bframes;
+  gint quality_vs_speed;
   guint max_subregions;
   DXGI_FORMAT encoder_format;
+
+  guint64 GetMaxBitrate () const
+  {
+    switch (rate_control.Mode) {
+      case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR:
+        return cbr.TargetBitRate;
+      case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR:
+        return vbr.PeakBitRate;
+      case D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR:
+        return qvbr.PeakBitRate;
+      default:
+        return 0;
+    }
+  }
 };
 
 enum GstD3D12EncoderSeiInsertMode
@@ -98,14 +140,18 @@ struct GstD3D12EncoderClass
                                GstVideoCodecState * state,
                                GstD3D12EncoderConfig * config);
 
-  gboolean  (*start_frame)    (GstD3D12Encoder * encoder,
+  gboolean  (*reconfigure)    (GstD3D12Encoder * encoder,
                                ID3D12VideoDevice * video_device,
-                               GstVideoCodecFrame * frame,
+                               GstD3D12EncoderConfig * config,
+                               D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS * seq_flags,
+                               gboolean * level_changed);
+
+  gboolean  (*start_frame)    (GstD3D12Encoder * encoder,
+                               const GstD3D12EncoderFrame * enc_frame,
                                D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC * seq_ctrl,
                                D3D12_VIDEO_ENCODER_PICTURE_CONTROL_DESC * picture_ctrl,
                                D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE * recon_pic,
-                               GstD3D12EncoderConfig * config,
-                               gboolean * need_new_session);
+                               const GstD3D12EncoderConfig * config);
 
   gboolean  (*end_frame)      (GstD3D12Encoder * encoder);
 
@@ -115,10 +161,43 @@ struct GstD3D12EncoderClass
 
 GType gst_d3d12_encoder_get_type (void);
 
-gboolean gst_d3d12_encoder_check_needs_new_session (D3D12_VIDEO_ENCODER_SUPPORT_FLAGS support_flags,
-                                                    D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS seq_flags);
+guint gst_d3d12_encoder_reset_gop (GstD3D12Encoder * encoder, guint gop_size);
 
-#define CHECK_SUPPORT_FLAG(flags, f) \
-    ((flags & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_ ##f) != 0)
+void gst_d3d12_encoder_configure_rate_control (GstD3D12Encoder * encoder,
+                                               const D3D12_FEATURE_DATA_VIDEO_ENCODER_SUPPORT * support,
+                                               D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE layout,
+                                               D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS * seq_flags);
+
+#define SUPPORT_FLAG(f) \
+    D3D12_VIDEO_ENCODER_SUPPORT_FLAG_ ##f
+
+#define ANALYSIS_FLAG(f) \
+    D3D12_VIDEO_ENCODER_RATE_CONTROL_FRAME_ANALYSIS_SUPPORT_FLAG_ ##f
+
+#define CODEC_SUPPORT_FLAG(codec, f) \
+    D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_ ##codec## _FLAG_ ##f
+
+#define CODEC_CONFIG_FLAG(codec, f) \
+    D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_ ##codec## _FLAG_ ##f
+
+#define PIC_CTRL_FLAG(codec, f) \
+    D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA_ ##codec## _FLAG_ ##f
 
 G_END_DECLS
+
+enum GstD3D12EncoderDirtyFlags
+{
+  GST_D3D12_ENCODER_DIRTY_NONE = 0,
+  GST_D3D12_ENCODER_DIRTY_GOP = (1 << 0),
+  GST_D3D12_ENCODER_DIRTY_RC = (1 << 1),
+  GST_D3D12_ENCODER_DIRTY_SLICE = (1 << 2),
+};
+
+DEFINE_ENUM_FLAG_OPERATORS (GstD3D12EncoderDirtyFlags);
+
+template <typename T>
+static inline bool
+has_flag (T flags, T mask)
+{
+  return (flags & mask) == mask;
+}

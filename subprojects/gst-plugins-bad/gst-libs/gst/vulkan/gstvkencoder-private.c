@@ -58,10 +58,32 @@ struct _GstVulkanEncoderPrivate
   gboolean started;
   gboolean session_reset;
 
+  /* Rate control state currently configured in the video session. It is
+   * sent to the driver either through the reset control command or through a
+   * rate-control-only control command. */
+  gboolean rc_update;
+  VkVideoEncodeRateControlInfoKHR active_rc_info;
+  VkVideoEncodeRateControlLayerInfoKHR active_rc_layer;
+  union
+  {
+    VkVideoEncodeH264RateControlLayerInfoKHR h264;
+    VkVideoEncodeH265RateControlLayerInfoKHR h265;
+    VkVideoEncodeAV1RateControlLayerInfoKHR av1;
+  } active_codec_rc_layer;
+  union
+  {
+    VkVideoEncodeH264RateControlInfoKHR h264;
+    VkVideoEncodeH265RateControlInfoKHR h265;
+    VkVideoEncodeAV1RateControlInfoKHR av1;
+  } active_codec_rc_info;
+
   gboolean layered_dpb;
   GstBufferPool *dpb_pool;
   GstBuffer *layered_buffer;
   GstVulkanImageView *layered_view;
+
+  GstBufferPool *bitstream_pool;
+  gsize bitstream_size;
 };
 
 /**
@@ -112,6 +134,68 @@ _clear_dpb_pool (GstVulkanEncoder * self)
 }
 
 static void
+_clear_bitstream_pool (GstVulkanEncoder * self)
+{
+  GstVulkanEncoderPrivate *priv =
+      gst_vulkan_encoder_get_instance_private (self);
+
+  if (priv->bitstream_pool) {
+    gst_buffer_pool_set_active (priv->bitstream_pool, FALSE);
+    gst_clear_object (&priv->bitstream_pool);
+  }
+  priv->bitstream_size = 0;
+}
+
+static gboolean
+_bitstream_pool_ensure (GstVulkanEncoder * self, gsize size)
+{
+  GstVulkanEncoderPrivate *priv =
+      gst_vulkan_encoder_get_instance_private (self);
+  GstCaps *profile_caps;
+  GstStructure *config;
+  GstBufferPool *pool;
+  guint pool_size = 0;
+
+  if (priv->bitstream_pool && size <= priv->bitstream_size)
+    return TRUE;
+
+  _clear_bitstream_pool (self);
+
+  profile_caps = gst_vulkan_encoder_profile_caps (self);
+  if (!profile_caps)
+    return FALSE;
+
+  pool = gst_vulkan_buffer_pool_new (self->queue->device);
+  config = gst_buffer_pool_get_config (pool);
+  gst_buffer_pool_config_set_params (config, profile_caps, size, 0, 0);
+  gst_vulkan_buffer_pool_config_set_allocation_params (config,
+      VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+  gst_caps_unref (profile_caps);
+
+  if (!gst_buffer_pool_set_config (pool, config)) {
+    GST_ERROR_OBJECT (self, "Failed to configure the bitstream pool");
+    gst_object_unref (pool);
+    return FALSE;
+  }
+
+  config = gst_buffer_pool_get_config (pool);
+  gst_buffer_pool_config_get_params (config, NULL, &pool_size, NULL, NULL);
+  gst_structure_free (config);
+
+  if (!gst_buffer_pool_set_active (pool, TRUE)) {
+    GST_ERROR_OBJECT (self, "Failed to activate the bitstream pool");
+    gst_object_unref (pool);
+    return FALSE;
+  }
+
+  priv->bitstream_pool = pool;
+  priv->bitstream_size = pool_size;
+
+  return TRUE;
+}
+
+static void
 gst_vulkan_encoder_finalize (GObject * object)
 {
   GstVulkanEncoder *self = GST_VULKAN_ENCODER (object);
@@ -119,6 +203,7 @@ gst_vulkan_encoder_finalize (GObject * object)
       gst_vulkan_encoder_get_instance_private (self);
 
   _clear_dpb_pool (self);
+  _clear_bitstream_pool (self);
 
   if (priv->callbacks_user_data && priv->callbacks_notify) {
     priv->callbacks_notify (priv->callbacks_user_data);
@@ -239,6 +324,11 @@ gst_vulkan_encoder_picture_init (GstVulkanEncoderPicture * pic,
 
   /* No slot attributed yet; -1 avoids releasing a live slot in clear(). */
   pic->dpb_slot.slotIndex = -1;
+  pic->dpb_buffer = NULL;
+  pic->in_buffer = NULL;
+  pic->out_buffer = NULL;
+  pic->img_view = NULL;
+  pic->dpb_view = NULL;
 
   if (priv->layered_dpb) {
     g_assert (priv->layered_buffer);
@@ -253,10 +343,10 @@ gst_vulkan_encoder_picture_init (GstVulkanEncoderPicture * pic,
       return FALSE;
   }
   pic->in_buffer = gst_buffer_ref (in_buffer);
-  pic->out_buffer =
-      gst_vulkan_video_codec_buffer_new (self->queue->device, &priv->profile,
-      VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, size_aligned);
-  if (!pic->out_buffer) {
+  if (!_bitstream_pool_ensure (self, size_aligned) ||
+      gst_buffer_pool_acquire_buffer (priv->bitstream_pool, &pic->out_buffer,
+          NULL) != GST_FLOW_OK) {
+    gst_clear_buffer (&pic->in_buffer);
     gst_clear_buffer (&pic->dpb_buffer);
     return FALSE;
   }
@@ -448,6 +538,9 @@ gst_vulkan_encoder_stop (GstVulkanEncoder * self)
   g_return_val_if_fail (GST_IS_VULKAN_ENCODER (self), FALSE);
 
   priv = gst_vulkan_encoder_get_instance_private (self);
+
+  _clear_bitstream_pool (self);
+
   if (!priv->started)
     return TRUE;
 
@@ -460,8 +553,93 @@ gst_vulkan_encoder_stop (GstVulkanEncoder * self)
   gst_clear_object (&priv->exec);
 
   priv->started = FALSE;
+  priv->rc_update = FALSE;
 
   return TRUE;
+}
+
+/**
+ * gst_vulkan_encoder_request_rate_control_update:
+ * @self: a #GstVulkanEncoder
+ *
+ * Requests the current rate control configuration to be sent to the driver
+ * with a rate-control-only vkCmdControlVideoCodingKHR() on the next frame.
+ *
+ * This does not reset the video session, so it does not invalidate the DPB
+ * or force an IDR.
+ */
+void
+gst_vulkan_encoder_request_rate_control_update (GstVulkanEncoder * self)
+{
+  GstVulkanEncoderPrivate *priv;
+
+  g_return_if_fail (GST_IS_VULKAN_ENCODER (self));
+
+  priv = gst_vulkan_encoder_get_instance_private (self);
+
+  priv->rc_update = TRUE;
+}
+
+static void
+_store_active_rc_state (GstVulkanEncoderPrivate * priv, guint codec,
+    const VkVideoEncodeRateControlInfoKHR * rc_info,
+    const VkVideoEncodeRateControlLayerInfoKHR * rc_layer)
+{
+  priv->active_rc_info = *rc_info;
+  priv->active_rc_layer = *rc_layer;
+
+  priv->active_rc_info.pNext = NULL;
+  priv->active_rc_layer.pNext = NULL;
+
+  switch (codec) {
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
+      if (rc_info->pNext) {
+        priv->active_codec_rc_info.h264 =
+            *(const VkVideoEncodeH264RateControlInfoKHR *) rc_info->pNext;
+        priv->active_codec_rc_info.h264.pNext = NULL;
+        priv->active_rc_info.pNext = &priv->active_codec_rc_info.h264;
+      }
+      if (rc_layer->pNext) {
+        priv->active_codec_rc_layer.h264 =
+            *(const VkVideoEncodeH264RateControlLayerInfoKHR *)
+            rc_layer->pNext;
+        priv->active_rc_layer.pNext = &priv->active_codec_rc_layer.h264;
+      }
+      break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR:
+      if (rc_info->pNext) {
+        priv->active_codec_rc_info.h265 =
+            *(const VkVideoEncodeH265RateControlInfoKHR *) rc_info->pNext;
+        priv->active_codec_rc_info.h265.pNext = NULL;
+        priv->active_rc_info.pNext = &priv->active_codec_rc_info.h265;
+      }
+      if (rc_layer->pNext) {
+        priv->active_codec_rc_layer.h265 =
+            *(const VkVideoEncodeH265RateControlLayerInfoKHR *)
+            rc_layer->pNext;
+        priv->active_rc_layer.pNext = &priv->active_codec_rc_layer.h265;
+      }
+      break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR:
+      if (rc_info->pNext) {
+        priv->active_codec_rc_info.av1 =
+            *(const VkVideoEncodeAV1RateControlInfoKHR *) rc_info->pNext;
+        priv->active_codec_rc_info.av1.pNext = NULL;
+        priv->active_rc_info.pNext = &priv->active_codec_rc_info.av1;
+      }
+      if (rc_layer->pNext) {
+        priv->active_codec_rc_layer.av1 =
+            *(const VkVideoEncodeAV1RateControlLayerInfoKHR *)
+            rc_layer->pNext;
+        priv->active_rc_layer.pNext = &priv->active_codec_rc_layer.av1;
+      }
+      break;
+    default:
+      break;
+  }
+
+  priv->active_rc_info.pLayers =
+      priv->active_rc_info.layerCount ? &priv->active_rc_layer : NULL;
 }
 
 #ifndef GST_DISABLE_GST_DEBUG
@@ -754,6 +932,7 @@ gst_vulkan_encoder_start (GstVulkanEncoder * self,
   _rate_control_mode_validate (self, &priv->caps, &priv->rc_mode);
 
   priv->session_reset = TRUE;
+  priv->rc_update = FALSE;
   priv->started = TRUE;
 
   return TRUE;
@@ -1061,6 +1240,13 @@ _setup_rate_control (GstVulkanEncoder * self, GstVulkanEncoderPicture * pic,
     .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
     .rateControlMode = priv->rc_mode,
   };
+  /* The layer info is always initialized because it is consumed even when
+   * rate control is disabled. */
+  *rc_layer = (VkVideoEncodeRateControlLayerInfoKHR) {
+    .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
+    .averageBitrate = 0, /* to be filled in callback */
+    .maxBitrate = 0, /* to be filled in callback */
+  };
   /* *INDENT-ON* */
 
   if (priv->rc_mode > VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) {
@@ -1072,15 +1258,8 @@ _setup_rate_control (GstVulkanEncoder * self, GstVulkanEncoderPicture * pic,
       fps_d = 1;
     }
 
-    *rc_layer = (VkVideoEncodeRateControlLayerInfoKHR) {
-      /* *INDENT-OFF* */
-      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
-      .averageBitrate = 0, /* to be filled in callback */
-      .maxBitrate = 0, /* to be filled in callback */
-      .frameRateNumerator = fps_n,
-      .frameRateDenominator = fps_d,
-      /* *INDENT-ON* */
-    };
+    rc_layer->frameRateNumerator = fps_n;
+    rc_layer->frameRateDenominator = fps_d;
 
     rc_info->layerCount++;
     rc_info->pLayers = rc_layer;
@@ -1160,6 +1339,8 @@ gst_vulkan_encoder_encode (GstVulkanEncoder * self, GstVideoInfo * info,
   VkVideoEncodeQualityLevelInfoKHR quality_info;
   VkVideoEncodeRateControlLayerInfoKHR rc_layer;
   VkVideoEncodeRateControlInfoKHR rc_info;
+  VkVideoEncodeRateControlInfoKHR *rc_expected = NULL;
+  gboolean rc_changed;
 
   g_return_val_if_fail (GST_IS_VULKAN_ENCODER (self), FALSE);
   g_return_val_if_fail (info != NULL && pic != NULL, FALSE);
@@ -1226,11 +1407,23 @@ gst_vulkan_encoder_encode (GstVulkanEncoder * self, GstVideoInfo * info,
   ref_slots[nb_refs] = pic->dpb_slot;
   ref_slots[nb_refs].slotIndex = -1;
 
+  rc_changed = priv->rc_update && !priv->session_reset;
+
+  /* The rate control state in the begin-coding pNext chain describes the
+   * state the device already has. When a change is pending, keep passing the
+   * last applied state there and send the new one with the control command
+   * below. */
+  if (rc_changed) {
+    rc_expected = &priv->active_rc_info;
+  } else if (!priv->session_reset) {
+    rc_expected = &rc_info;
+  }
+
   /* Setup the begin coding structure using the reference slots */
   /* *INDENT-OFF* */
   begin_coding = (VkVideoBeginCodingInfoKHR) {
     .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
-    .pNext = !priv->session_reset ? &rc_info : NULL,
+    .pNext = rc_expected,
     .videoSession = priv->session.session->handle,
     .videoSessionParameters = priv->session_params->handle,
     .referenceSlotCount = nb_refs + 1,
@@ -1252,6 +1445,10 @@ again:
      first attempt of encoding.
    */
   if (priv->session_reset) {
+    priv->vk.CmdControlVideoCoding (cmd_buf->cmd, &coding_ctrl);
+  } else if (rc_changed) {
+    coding_ctrl.pNext = &rc_info;
+    coding_ctrl.flags = VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR;
     priv->vk.CmdControlVideoCoding (cmd_buf->cmd, &coding_ctrl);
   }
 
@@ -1362,9 +1559,11 @@ again:
     goto bail;
   }
 
-  if (priv->session_reset) {
-    priv->session_reset = FALSE;
-  }
+  if (priv->session_reset || rc_changed)
+    _store_active_rc_state (priv, self->codec, &rc_info, &rc_layer);
+
+  priv->session_reset = FALSE;
+  priv->rc_update = FALSE;
 
   /* Wait the operation to complete or we might have a failing query */
   gst_vulkan_operation_wait (priv->exec);
@@ -1539,7 +1738,9 @@ gst_vulkan_encoder_set_rc_mode (GstVulkanEncoder * self,
   if (priv->rc_mode == rc_mode)
     return;
 
-  priv->session_reset = TRUE;
+  if (priv->started)
+    priv->rc_update = TRUE;
+
   priv->rc_mode = rc_mode;
 }
 
